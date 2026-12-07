@@ -466,6 +466,7 @@ def settings_general_submit(
     bwlimit_mbps: str = Form(...),
     transcode_av1: str | None = Form(None),
     transcode_safety_margin: str | None = Form(None),
+    recode_cq: str | None = Form(None),
 ):
     values = {
         "dry_run": "true" if dry_run else "false",
@@ -475,6 +476,7 @@ def settings_general_submit(
         "bwlimit_mbps": bwlimit_mbps,
         "transcode_av1": "true" if transcode_av1 else "false",
         "transcode_safety_margin": transcode_safety_margin or str(SAFETY_MARGIN_DEFAULT),
+        "recode_cq": recode_cq or str(transcode.DEFAULT_CQ),
     }
     with session(settings.db_path) as conn:
         for key, value in values.items():
@@ -874,7 +876,7 @@ def transfer_log(
     request: Request,
     min_gb: float | None = None,
     max_gb: float | None = None,
-    av1_only: bool = False,
+    recode_only: bool = False,
     redownload_error: str | None = None,
     redownload_result: str | None = None,
     log_app_id: str | None = None,
@@ -896,13 +898,15 @@ def transfer_log(
     and each file in that list can be sent back to Radarr for a fresh,
     smaller-release search (POST /log/redownload[-bulk]).
 
-    ?av1_only=true is a second, independent filter dimension alongside the
-    size bands -- every file library.py's background scan found AV1-coded
-    (only populated when Settings -> General's `transcode_av1` is on; see
-    library.py's _annotate_av1). Shares the exact same filtered-file table
-    and its Redownload/Recode bulk actions as the size-band view; nothing
-    is transcoded automatically anywhere -- a file only ever gets GPU
-    recoded because it was checked here and submitted to
+    ?recode_only=true is a second, independent filter dimension alongside
+    the size bands -- every file library.py's background scan found
+    eligible for GPU recode, i.e. coded with anything other than HEVC, not
+    just AV1 despite the underlying setting's name (only populated when
+    Settings -> General's `transcode_av1` is on; see library.py's
+    _annotate_recode_eligibility). Shares the exact same filtered-file
+    table and its Redownload/Recode bulk actions as the size-band view;
+    nothing is transcoded automatically anywhere -- a file only ever gets
+    GPU recoded because it was checked here and submitted to
     POST /log/recode-bulk (jobs/recode.py processes the queue).
     """
     # log_app_id is deliberately `str | None`, not `int | None` -- confirmed
@@ -960,12 +964,12 @@ def transfer_log(
         }
         for lower, upper in _size_bucket_bounds()
     ]
-    av1_count = sum(1 for f in movie_files if f.get("is_av1")) if transcode_av1_enabled else 0
+    recode_count = sum(1 for f in movie_files if f.get("recode_eligible")) if transcode_av1_enabled else 0
 
     filtered_movie_files = None
-    if av1_only:
+    if recode_only:
         filtered_movie_files = sorted(
-            (f for f in movie_files if f.get("is_av1")),
+            (f for f in movie_files if f.get("recode_eligible")),
             key=lambda f: f["size_bytes"],
             reverse=True,
         )
@@ -1022,8 +1026,8 @@ def transfer_log(
             "size_buckets": size_buckets,
             "min_gb": min_gb,
             "max_gb": max_gb,
-            "av1_only": av1_only,
-            "av1_count": av1_count,
+            "recode_only": recode_only,
+            "recode_count": recode_count,
             "transcode_av1_enabled": transcode_av1_enabled,
             "recode_jobs": recode_jobs,
             "filtered_movie_files": filtered_movie_files,
@@ -1140,7 +1144,7 @@ def _log_redirect_url(
     min_gb: float | None,
     max_gb: float | None,
     *,
-    av1_only: bool = False,
+    recode_only: bool = False,
     error: str | None = None,
     result: str | None = None,
 ) -> str:
@@ -1149,8 +1153,8 @@ def _log_redirect_url(
         params.append(f"min_gb={min_gb}")
     if max_gb is not None:
         params.append(f"max_gb={max_gb}")
-    if av1_only:
-        params.append("av1_only=true")
+    if recode_only:
+        params.append("recode_only=true")
     if error:
         params.append(f"redownload_error={quote(error)}")
     if result:
@@ -1167,7 +1171,7 @@ def log_redownload(
     quality_profile_id: str = Form(""),
     min_gb: float | None = Form(None),
     max_gb: float | None = Form(None),
-    av1_only: str | None = Form(None),
+    recode_only: str | None = Form(None),
 ):
     """The Log page's per-file Redownload button. Depending on what Radarr
     currently knows about this file (see _classify_redownload): deletes a
@@ -1201,13 +1205,13 @@ def log_redownload(
         )
     except ValueError as exc:
         return RedirectResponse(
-            _log_redirect_url(min_gb, max_gb, av1_only=bool(av1_only), error=str(exc)), status_code=303
+            _log_redirect_url(min_gb, max_gb, recode_only=bool(recode_only), error=str(exc)), status_code=303
         )
     except httpx.HTTPError:
         logger.exception("redownload failed for app %r, path %r", app_id, path)
         return RedirectResponse(
             _log_redirect_url(
-                min_gb, max_gb, av1_only=bool(av1_only), error="Could not reach Radarr -- see the server log."
+                min_gb, max_gb, recode_only=bool(recode_only), error="Could not reach Radarr -- see the server log."
             ),
             status_code=303,
         )
@@ -1215,7 +1219,7 @@ def log_redownload(
         client.close()
 
     return RedirectResponse(
-        _log_redirect_url(min_gb, max_gb, av1_only=bool(av1_only), result=f"Redownload: {outcome}."),
+        _log_redirect_url(min_gb, max_gb, recode_only=bool(recode_only), result=f"Redownload: {outcome}."),
         status_code=303,
     )
 
@@ -1226,7 +1230,7 @@ def log_redownload_bulk(
     quality_profile_id: str = Form(""),
     min_gb: float | None = Form(None),
     max_gb: float | None = Form(None),
-    av1_only: str | None = Form(None),
+    recode_only: str | None = Form(None),
 ):
     """The Log page's checkbox-driven bulk redownload. Each `paths` value
     is "<app_id>|<path>" -- every row's checkbox is unchecked by default
@@ -1242,7 +1246,7 @@ def log_redownload_bulk(
     if not paths:
         return RedirectResponse(
             _log_redirect_url(
-                min_gb, max_gb, av1_only=bool(av1_only), error="No files were checked -- nothing to redownload."
+                min_gb, max_gb, recode_only=bool(recode_only), error="No files were checked -- nothing to redownload."
             ),
             status_code=303,
         )
@@ -1331,7 +1335,7 @@ def log_redownload_bulk(
             reasons.append("a Radarr request failed or timed out for some")
         result += f" ({'; '.join(reasons)}) -- see the server log." if reasons else "."
     return RedirectResponse(
-        _log_redirect_url(min_gb, max_gb, av1_only=bool(av1_only), result=result), status_code=303
+        _log_redirect_url(min_gb, max_gb, recode_only=bool(recode_only), result=result), status_code=303
     )
 
 
@@ -1340,7 +1344,7 @@ def log_recode_bulk(
     paths: list[str] = Form(default=[]),
     min_gb: float | None = Form(None),
     max_gb: float | None = Form(None),
-    av1_only: str | None = Form(None),
+    recode_only: str | None = Form(None),
 ):
     """The Log page's checkbox-driven bulk GPU recode -- same `paths`
     convention ("<app_id>|<path>") and the same checkboxes as the
@@ -1355,10 +1359,10 @@ def log_recode_bulk(
     hidden in the template -- the checkbox is what "enables the recoding
     feature via GPU" means; this route must refuse to even queue anything
     while it's off, the same way the Library page hides the button then.
-    A checked file that isn't actually AV1-coded (possible since this
-    button is available from any filtered view, not just the AV1 one) is
-    silently skipped and counted, never queued -- there's nothing for a
-    GPU recode to do to a file that isn't AV1.
+    A checked file that isn't actually eligible (already HEVC, or
+    unreadable -- possible since this button is available from any
+    filtered view, not just the recode-opportunity one) is silently
+    skipped and counted, never queued.
     """
     with session(settings.db_path) as conn:
         enabled_row = conn.execute("SELECT value FROM settings WHERE key = 'transcode_av1'").fetchone()
@@ -1367,7 +1371,7 @@ def log_recode_bulk(
                 _log_redirect_url(
                     min_gb,
                     max_gb,
-                    av1_only=bool(av1_only),
+                    recode_only=bool(recode_only),
                     error="GPU recode is disabled -- enable it in Settings -> General first.",
                 ),
                 status_code=303,
@@ -1376,13 +1380,13 @@ def log_recode_bulk(
         if not paths:
             return RedirectResponse(
                 _log_redirect_url(
-                    min_gb, max_gb, av1_only=bool(av1_only), error="No files were checked -- nothing to recode."
+                    min_gb, max_gb, recode_only=bool(recode_only), error="No files were checked -- nothing to recode."
                 ),
                 status_code=303,
             )
 
         queued = 0
-        skipped_not_av1 = 0
+        skipped_not_eligible = 0
         skipped_missing = 0
         for raw in paths:
             app_id_str, _, path = raw.partition("|")
@@ -1394,8 +1398,8 @@ def log_recode_bulk(
             if not file_path.is_file():
                 skipped_missing += 1
                 continue
-            if not transcode.is_av1(file_path):
-                skipped_not_av1 += 1
+            if not transcode.is_recode_eligible(file_path):
+                skipped_not_eligible += 1
                 continue
             conn.execute(
                 "INSERT INTO recode_jobs (app_id, path, original_size_bytes) VALUES (?, ?, ?)",
@@ -1408,15 +1412,18 @@ def log_recode_bulk(
         result_parts.append(
             f"Queued {queued} file{'s' if queued != 1 else ''} for GPU recode -- see Recent recodes below."
         )
-    if skipped_not_av1:
-        result_parts.append(f"Skipped {skipped_not_av1} non-AV1 file{'s' if skipped_not_av1 != 1 else ''}.")
+    if skipped_not_eligible:
+        result_parts.append(
+            f"Skipped {skipped_not_eligible} file{'s' if skipped_not_eligible != 1 else ''} "
+            "not eligible (already HEVC or unreadable)."
+        )
     if skipped_missing:
         result_parts.append(f"Skipped {skipped_missing} missing file{'s' if skipped_missing != 1 else ''}.")
     if not result_parts:
         result_parts.append("Nothing was queued.")
 
     return RedirectResponse(
-        _log_redirect_url(min_gb, max_gb, av1_only=bool(av1_only), result=" ".join(result_parts)),
+        _log_redirect_url(min_gb, max_gb, recode_only=bool(recode_only), result=" ".join(result_parts)),
         status_code=303,
     )
 

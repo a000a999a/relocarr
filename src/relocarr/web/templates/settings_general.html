@@ -30,23 +30,32 @@
 
   <label><input type="checkbox" name="transcode_av1" {% if settings.transcode_av1 == 'true' %}checked{% endif %}> Enable GPU recode (NVIDIA NVENC only)</label>
   <p style="color: var(--text-dim); font-size: 12px; margin: 4px 0 0;">
-    Nothing is transcoded automatically -- this only makes the Library page's AV1-opportunity
-    filter and its "Recode checked files below (GPU)" action available, so you pick which files
-    to recode yourself, the same way Redownload works there. Known constraint, not a bug: requires
-    an NVIDIA GPU with NVENC HEVC encode support and a working
+    Nothing is transcoded automatically -- this only makes the Library page's recode-opportunity
+    filter (any file not already HEVC-coded) and its "Recode checked files below (GPU)" action
+    available, so you pick which files to recode yourself, the same way Redownload works there.
+    Known constraint, not a bug: requires an NVIDIA GPU with NVENC HEVC encode support and a working
     <code>nvidia-container-toolkit</code> passthrough into this container -- AMD/Intel GPU encode
-    and CPU-only encode are not supported in this version. See the README's "AV1 transcode: known
+    and CPU-only encode are not supported in this version. See the README's "GPU recode: known
     constraints" section.
   </p>
 
-  <label for="transcode_safety_margin">Transcode safety margin (0.0-1.0)</label>
+  <label for="transcode_safety_margin">AV1 transcode safety margin (0.0-1.0)</label>
   <input type="number" name="transcode_safety_margin" id="transcode_safety_margin" min="0.01" max="1" step="0.01" value="{{ settings.transcode_safety_margin }}">
   <p style="color: var(--text-dim); font-size: 12px; margin: 4px 0 0;">
-    Headroom against bitrate drift when sizing the transcoded video stream, so
+    AV1 sources only: headroom against bitrate drift when sizing the transcoded video stream, so
     the result stays under the original file's size -- that check is a hard
     gate, not itself configurable. Lower is safer (smaller output, more margin
     for error); higher trades some of that margin for closer-to-original
     quality.
+  </p>
+
+  <label for="recode_cq">Recode quality for non-AV1 sources (CQ, 1-51)</label>
+  <input type="number" name="recode_cq" id="recode_cq" min="1" max="51" step="1" value="{{ settings.recode_cq }}">
+  <p style="color: var(--text-dim); font-size: 12px; margin: 4px 0 0;">
+    Any source already coded with something other than AV1 or HEVC (e.g. H.264) is recoded at this
+    fixed visual-quality target instead of a bitrate budget -- NVENC picks the bitrate per scene to
+    hit it. Lower means higher quality and a larger output; higher means smaller but lower quality.
+    The "output must not exceed the original's size" check still applies regardless.
   </p>
 
   <button type="submit">Save</button>

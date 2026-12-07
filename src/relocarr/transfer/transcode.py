@@ -22,6 +22,24 @@ _BUFSIZE_MULTIPLIER = 2.0
 _MIN_VIDEO_BPS = 100_000
 _DURATION_TOLERANCE_SECONDS = 2.0
 
+# CQ (constant-quality) mode: used for any non-AV1, non-HEVC source, where
+# the AV1 path's nonvideo-byte-footprint budget math doesn't apply -- see
+# PLAN.md Sec19. NVENC's own "-rc vbr -cq N" is the closest equivalent to
+# libx264/libx265's CRF: a fixed visual-quality target, with the encoder
+# choosing bitrate per scene rather than the caller computing one. 28 is a
+# conservative middle value (lower = higher quality & larger output);
+# Settings -> General's "Recode quality" field overrides it.
+DEFAULT_CQ = 28
+_CQ_MIN = 1
+_CQ_MAX = 51
+# A cap against the source's own average bitrate, not a sizing lever like
+# BitrateBudget -- CQ mode's quality target does the real sizing work.
+# This just stops a pathological high-complexity scene from pushing VBR
+# toward a bitrate verify_transcode would reject anyway, without spending
+# the whole encode's GPU time finding that out the hard way.
+_CQ_MAXRATE_RATIO = 0.9
+_CQ_BUFSIZE_MULTIPLIER = 1.5
+
 
 @dataclass
 class ProbeResult:
@@ -58,10 +76,22 @@ def parse_safety_margin(raw: str | None, *, default: float = SAFETY_MARGIN_DEFAU
         return default
 
 
-def is_av1(path: Path, *, ffprobe_bin: str = "ffprobe") -> bool:
-    """True if the primary (index 0) video stream is AV1-coded. The only
-    question this feature currently asks -- see README's known-constraints
-    section re: source/target codec pair being fixed in this version."""
+def parse_cq(raw: str | None, *, default: int = DEFAULT_CQ) -> int:
+    """Defensive parse of Settings -> General's CQ-mode quality value, same
+    pattern as parse_safety_margin -- falls back to the module default
+    rather than letting a bad/missing/out-of-range value reach ffmpeg's
+    `-cq` argument.
+    """
+    try:
+        value = int(float(raw))
+        return value if _CQ_MIN <= value <= _CQ_MAX else default
+    except (TypeError, ValueError):
+        return default
+
+
+def get_video_codec(path: Path, *, ffprobe_bin: str = "ffprobe") -> str | None:
+    """The primary (index 0) video stream's codec name (e.g. "av1", "h264",
+    "hevc"), or None if the probe fails or the stream can't be read."""
     proc = subprocess.run(
         [
             ffprobe_bin, "-v", "error", "-select_streams", "v:0",
@@ -69,7 +99,30 @@ def is_av1(path: Path, *, ffprobe_bin: str = "ffprobe") -> bool:
         ],
         capture_output=True, text=True,
     )
-    return proc.returncode == 0 and proc.stdout.strip() == "av1"
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def is_av1(path: Path, *, ffprobe_bin: str = "ffprobe") -> bool:
+    """True if the primary (index 0) video stream is AV1-coded. Distinct
+    from the broader is_recode_eligible check below: AV1 sources keep using
+    the nonvideo-byte-footprint bitrate budget (process_recode_job picks
+    the sizing strategy based on this), everything else uses CQ mode.
+    """
+    return get_video_codec(path, ffprobe_bin=ffprobe_bin) == "av1"
+
+
+def is_recode_eligible(path: Path, *, ffprobe_bin: str = "ffprobe") -> bool:
+    """True if the primary video stream is coded with anything other than
+    HEVC -- the Library page's GPU-recode opportunity filter and the
+    /log/recode-bulk enqueue gate both use this. Recoding an already-HEVC
+    file would be a second lossy pass for little to no size benefit, so
+    it's excluded; an unreadable/unprobeable file is excluded too (nothing
+    to safely queue).
+    """
+    codec = get_video_codec(path, ffprobe_bin=ffprobe_bin)
+    return codec is not None and codec != "hevc"
 
 
 def hevc_nvenc_available(*, ffmpeg_bin: str = "ffmpeg") -> ProbeResult:
@@ -169,19 +222,38 @@ def compute_bitrate_budget(
     )
 
 
+def compute_cq_maxrate_bps(
+    *, total_size_bytes: int, duration_seconds: float, ratio: float = _CQ_MAXRATE_RATIO
+) -> int:
+    """CQ mode's maxrate cap: a fraction of the source's own average total
+    bitrate (total size / duration), not a sizing lever -- see the
+    _CQ_MAXRATE_RATIO comment above.
+    """
+    source_bps = total_size_bytes * 8 / duration_seconds
+    return int(source_bps * ratio)
+
+
 def transcode_to_hevc(
     source: Path,
     dest: Path,
-    budget: BitrateBudget,
+    budget: BitrateBudget | None = None,
     *,
+    cq: int | None = None,
+    maxrate_bps: int | None = None,
     ffmpeg_bin: str = "ffmpeg",
     timeout: float | None = None,
 ) -> TranscodeResult:
-    """AV1 -> HEVC via NVENC, writing to `dest` directly -- caller's
+    """-> HEVC via NVENC, writing to `dest` directly -- caller's
     responsibility to use a temp name on the same filesystem as the real
     destination and only rename over it after verify_transcode passes
-    (see jobs/machine.py's advance_transcode), same atomic-replace pattern
+    (see jobs/recode.py's process_recode_job), same atomic-replace pattern
     transfer/copier.py's rsync_copy already relies on.
+
+    Two mutually exclusive sizing modes: pass `budget` (a BitrateBudget) for
+    the AV1 path's fixed video bitrate; pass `cq` for CQ mode -- NVENC picks
+    the bitrate per scene to hit a constant visual-quality target, with
+    `maxrate_bps` (see compute_cq_maxrate_bps) as an optional safety cap, not
+    the primary sizing lever. Exactly one of the two must be given.
 
     `-c copy` by default, overriding only the first video stream
     (`-c:v:0`) to hevc_nvenc -- leaves audio, subtitles, and any secondary
@@ -197,15 +269,24 @@ def transcode_to_hevc(
     and risking ffmpeg misinterpreting stray bytes as a command, including
     quit, mid-encode.
     """
+    if budget is not None:
+        rc_args = [
+            "-rc", "vbr",
+            "-b:v", str(budget.video_bps),
+            "-maxrate", str(budget.maxrate_bps),
+            "-bufsize", str(budget.bufsize_bps),
+        ]
+    else:
+        rc_args = ["-rc", "vbr", "-cq", str(cq if cq is not None else DEFAULT_CQ)]
+        if maxrate_bps is not None:
+            rc_args += ["-maxrate", str(maxrate_bps), "-bufsize", str(int(maxrate_bps * _CQ_BUFSIZE_MULTIPLIER))]
+
     try:
         proc = subprocess.run(
             [
                 ffmpeg_bin, "-hide_banner", "-nostdin", "-y", "-i", str(source),
                 "-map", "0", "-c", "copy", "-c:v:0", "hevc_nvenc",
-                "-preset", "p7", "-tune", "hq", "-rc", "vbr",
-                "-b:v", str(budget.video_bps),
-                "-maxrate", str(budget.maxrate_bps),
-                "-bufsize", str(budget.bufsize_bps),
+                "-preset", "p7", "-tune", "hq", *rc_args,
                 "-map_metadata", "0",
                 str(dest),
             ],

@@ -109,7 +109,7 @@ def test_system_page_renders_with_no_apps(client):
     resp = client.get("/system")
     assert resp.status_code == 200
     assert "No apps configured yet." in resp.text
-    assert "1.6.0" in resp.text  # version
+    assert "1.7.0" in resp.text  # version
 
 
 def test_system_page_shows_the_log_file_path(client):
@@ -596,3 +596,22 @@ def test_settings_general_saves_a_bwlimit_override(client):
 
     resp = client.get("/settings/general")
     assert 'value="25"' in resp.text
+
+
+def test_settings_general_saves_a_recode_cq_override(client):
+    resp = client.post(
+        "/settings/general",
+        data={
+            "poll_interval_seconds": "15",
+            "sidecar_extensions": "srt",
+            "verify_mode": "size",
+            "bwlimit_mbps": "10",
+            "recode_cq": "22",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+
+    with session(app_settings.db_path) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'recode_cq'").fetchone()
+    assert row["value"] == "22"

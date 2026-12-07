@@ -964,9 +964,10 @@ ever shipping to users once a real concern surfaced: auto-transcoding every AV1 
 takes the decision away from the person who actually has to live with the quality/size tradeoff,
 and conflates two different jobs (routine import vs. a deliberate "shrink this file" choice).
 Redesigned as a manual tool instead, modeled directly on the existing Redownload feature rather
-than invented from scratch: the Library page's size-bucket line gains a parallel "AV1-coded
-(GPU recode candidates)" filter (`?av1_only=true`, library.py's `_annotate_av1` — see below), and
-its filtered file table (any filter, not just the AV1 one) gains a second bulk-action button,
+than invented from scratch: the Library page's size-bucket line gains a parallel "not HEVC
+(GPU recode candidates)" filter (`?recode_only=true`, library.py's `_annotate_recode_eligibility`
+— see below), and its filtered file table (any filter, not just the recode one) gains a second
+bulk-action button,
 "Recode checked files below (GPU)", alongside Redownload — both read the same checkboxes via one
 shared `<form>` and two `formaction`-targeted submit buttons. Settings → General's `transcode_av1`
 checkbox no longer transcodes anything by itself; it only gates whether this filter/button exist
@@ -996,11 +997,36 @@ still always left untouched on any failure, exactly as before ("zero data loss" 
 "smaller file" every time, it's just visible instead of hidden). Results and in-progress state
 show on the Library page's new "Recent recodes" table, the same pattern as "Recent transfers".
 
-`library.py`'s `_annotate_av1` populates the `is_av1` flag the filter and opportunity count read:
-only runs (an ffprobe subprocess per new/changed file) while `transcode_av1` is enabled, and caps
-new probes per scan cycle (`MAX_AV1_PROBES_PER_SCAN`) so a cold cache against a large library
-can't blow the existing scan timeout — an unprobed file just catches up over a later cycle.
-Results are cached by (path, mtime, size) across cycles, so an unchanged file is never re-probed.
+`library.py`'s `_annotate_recode_eligibility` populates the `recode_eligible` flag the filter and
+opportunity count read: only runs (an ffprobe subprocess per new/changed file) while
+`transcode_av1` is enabled, and caps new probes per scan cycle (`MAX_RECODE_PROBES_PER_SCAN`) so a
+cold cache against a large library can't blow the existing scan timeout — an unprobed file just
+catches up over a later cycle. Results are cached by (path, mtime, size) across cycles, so an
+unchanged file is never re-probed.
+
+**Generalized beyond AV1 (2026-12-07, same day).** Prompted by the user noticing Redownload can't
+help when no smaller release exists at all — GPU recode is then the only lever left, and
+restricting it to AV1 sources left every other inefficiently-coded file (old H.264 rips, etc.)
+with no path to a smaller file either. Source scope widened from "is it AV1" to "is it anything
+other than HEVC" (`transfer/transcode.py`'s `is_recode_eligible`/`get_video_codec`, used by both
+the Library page's opportunity filter and the `/log/recode-bulk` enqueue gate) — recoding an
+already-HEVC file would be a second lossy pass for little size benefit, so that's still excluded.
+AV1 sources keep the existing non-video-byte-footprint bitrate budget (tuned specifically around
+AV1's audio/subtitle footprint quirk — see above); every other newly-eligible codec uses a new CQ
+(constant-quality) mode instead, since that budget math doesn't generalize to arbitrary sources.
+CQ mode (`-rc vbr -cq N`, NVENC's closest equivalent to libx264/libx265's CRF) lets the encoder
+pick bitrate per scene to hit a fixed quality target instead of the caller computing one; a new
+Settings → General field, "Recode quality" (`recode_cq`, default 28, parsed defensively by
+`parse_cq`), controls it. A maxrate cap derived from the source's own average bitrate
+(`compute_cq_maxrate_bps`, ratio 0.9) rides along as a secondary safety net, not the real sizing
+lever — it just stops a pathological high-complexity encode from burning GPU time heading toward a
+result `verify_transcode` would reject anyway. `jobs/recode.py`'s `process_recode_job` picks the
+sizing strategy by probing the source codec first (`get_video_codec`); the output side of the
+pipeline — encode, then the hard duration/codec/size verification gate — is unchanged and applies
+identically regardless of which sizing mode produced the file. The `transcode_av1` setting key and
+`is_av1()` function names were deliberately left as-is rather than renamed, to avoid a settings
+migration and because `is_av1()` still answers a real question (which sizing branch to take); only
+user-facing labels and the `av1_only` query param (now `recode_only`) were renamed for accuracy.
 
 Known constraints (by design, not oversights — candidates for a future roadmap item if demand
 shows up):
@@ -1014,10 +1040,9 @@ shows up):
   feature flag itself are configurable (Settings → General) — more knobs for an opt-in feature
   whose whole value is "safe and bounded" felt like more ways to misconfigure it than value
   added, for a first cut.
-* **Source/target codec pair is fixed:** AV1 in, HEVC out — this specific deployment's actual
-  decode gap, not a general "any codec to any codec" transcode system. Generalizing
-  `is_av1()`/`transcode_to_hevc()` to configurable source-codec-list/target-codec would be
-  straightforward later if a different decode gap shows up, but wasn't built speculatively.
+* **Target codec is fixed at HEVC** — any other codec (AV1, H.264, VP9, ...) is eligible as a
+  source (see "Generalized beyond AV1" above), but the output is always HEVC; a configurable
+  target codec wasn't built speculatively.
 * **No GPU device selection setting** — deliberately deferred to the standard
   `NVIDIA_VISIBLE_DEVICES`/`NVIDIA_DRIVER_CAPABILITIES` Docker/NVIDIA conventions rather than a
   relocarr-specific one, so it composes with however a user already manages multi-GPU Docker
@@ -1030,12 +1055,15 @@ shows up):
   recipe. Deliberately not baked into the default image: it would be dead weight (and an
   unredistributable-license surprise, `--enable-nonfree`) for every user who doesn't need it.
 
-Modules: `transfer/transcode.py` (the encode/verify pipeline, unchanged from the original
-version), new `jobs/recode.py` (the queue + its background loop), new `recode_jobs` table
-(`db.py`). Tests: `tests/test_transcode.py`, new `tests/test_recode.py`, plus wiring tests in
-`tests/test_library.py` (`_annotate_av1`), `tests/test_log_page.py` (the filter, both bulk
-buttons, and the Recent recodes table).
+Modules: `transfer/transcode.py` (the encode/verify pipeline — AV1's bitrate-budget path
+unchanged, CQ-mode path and codec detection added for the generalization), `jobs/recode.py` (the
+queue + its background loop, now branching on source codec), new `recode_jobs` table (`db.py`).
+Tests: `tests/test_transcode.py`, `tests/test_recode.py`, plus wiring tests in
+`tests/test_library.py` (`_annotate_recode_eligibility`), `tests/test_log_page.py` (the filter,
+both bulk buttons, and the Recent recodes table).
 
 Version bumped 1.4.0 -> 1.5.0 (new setting = feature, not just a fix). 15 new tests, 381 passing.
 Redesigned same day (automatic → manual, user-selected) before ever being used in production;
-version bumped again 1.5.0 -> 1.6.0. 24 new/changed tests, 396 passing.
+version bumped again 1.5.0 -> 1.6.0. 24 new/changed tests, 396 passing. Generalized beyond AV1
+same day (any non-HEVC source, CQ mode); version bumped again 1.6.0 -> 1.7.0. 20 new/changed
+tests, 416 passing.

@@ -127,15 +127,23 @@ DEFAULT_SETTINGS = {
     "plex_base_url": "",  # empty = not configured yet; see plex.py
     "plex_token": "",
     "transcode_av1": "false",  # opt-in, NVENC-only -- gates the Library page's
-                                # AV1-opportunity filter and its manual
-                                # "Recode checked files below (GPU)" action
-                                # (jobs/recode.py); never transcodes anything
-                                # by itself. Off by default: most users have
-                                # no GPU passthrough wired into Docker at all.
+                                # recode-opportunity filter (any non-HEVC
+                                # source, not just AV1 despite the key's
+                                # name -- left as-is to avoid a settings
+                                # migration) and its manual "Recode checked
+                                # files below (GPU)" action (jobs/recode.py);
+                                # never transcodes anything by itself. Off by
+                                # default: most users have no GPU passthrough
+                                # wired into Docker at all.
     "transcode_safety_margin": "0.85",  # headroom against VBR drift when
-                                         # computing the video bitrate budget --
-                                         # see transfer/transcode.py's
-                                         # compute_bitrate_budget.
+                                         # computing the AV1 path's video
+                                         # bitrate budget -- see
+                                         # transfer/transcode.py's
+                                         # compute_bitrate_budget. Unused for
+                                         # non-AV1 sources (CQ mode instead).
+    "recode_cq": "28",  # constant-quality target for non-AV1 recode sources
+                         # (lower = higher quality & larger output) -- see
+                         # transfer/transcode.py's DEFAULT_CQ/parse_cq.
 }
 
 

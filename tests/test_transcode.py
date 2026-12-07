@@ -1,11 +1,16 @@
 from unittest.mock import patch
 
 from relocarr.transfer.transcode import (
+    DEFAULT_CQ,
     SAFETY_MARGIN_DEFAULT,
     BitrateBudget,
     compute_bitrate_budget,
+    compute_cq_maxrate_bps,
+    get_video_codec,
     hevc_nvenc_available,
     is_av1,
+    is_recode_eligible,
+    parse_cq,
     parse_safety_margin,
     transcode_to_hevc,
     verify_transcode,
@@ -35,6 +40,37 @@ def test_is_av1_false_for_other_codecs(tmp_path):
 def test_is_av1_false_on_ffprobe_failure(tmp_path):
     with patch("subprocess.run", return_value=_completed(returncode=1)):
         assert is_av1(tmp_path / "movie.mkv") is False
+
+
+def test_get_video_codec_returns_the_codec_name(tmp_path):
+    with patch("subprocess.run", return_value=_completed(stdout="h264\n")):
+        assert get_video_codec(tmp_path / "movie.mkv") == "h264"
+
+
+def test_get_video_codec_returns_none_on_ffprobe_failure(tmp_path):
+    with patch("subprocess.run", return_value=_completed(returncode=1)):
+        assert get_video_codec(tmp_path / "movie.mkv") is None
+
+
+def test_get_video_codec_returns_none_on_blank_output(tmp_path):
+    with patch("subprocess.run", return_value=_completed(stdout="\n")):
+        assert get_video_codec(tmp_path / "movie.mkv") is None
+
+
+def test_is_recode_eligible_true_for_any_non_hevc_codec(tmp_path):
+    for codec in ("av1", "h264", "vp9", "mpeg4"):
+        with patch("subprocess.run", return_value=_completed(stdout=f"{codec}\n")):
+            assert is_recode_eligible(tmp_path / "movie.mkv") is True
+
+
+def test_is_recode_eligible_false_for_hevc(tmp_path):
+    with patch("subprocess.run", return_value=_completed(stdout="hevc\n")):
+        assert is_recode_eligible(tmp_path / "movie.mkv") is False
+
+
+def test_is_recode_eligible_false_when_codec_cannot_be_determined(tmp_path):
+    with patch("subprocess.run", return_value=_completed(returncode=1)):
+        assert is_recode_eligible(tmp_path / "movie.mkv") is False
 
 
 def test_hevc_nvenc_available_true_on_success(tmp_path):
@@ -108,6 +144,53 @@ def test_transcode_to_hevc_builds_expected_ffmpeg_invocation(tmp_path):
     assert "-c" in args and "copy" in args
     assert "-c:v:0" in args and "hevc_nvenc" in args
     assert "-b:v" in args and str(budget.video_bps) in args
+
+
+def test_transcode_to_hevc_cq_mode_builds_expected_ffmpeg_invocation(tmp_path):
+    with patch("subprocess.run", return_value=_completed(returncode=0)) as mock_run:
+        result = transcode_to_hevc(tmp_path / "in.mkv", tmp_path / "out.mkv", cq=28, maxrate_bps=5_000_000)
+    assert result.ok
+    args = mock_run.call_args[0][0]
+    assert "-cq" in args and "28" in args
+    assert "-b:v" not in args  # CQ mode -- NVENC picks the bitrate itself
+    assert "-maxrate" in args and "5000000" in args
+    assert "-bufsize" in args
+
+
+def test_transcode_to_hevc_cq_mode_without_maxrate_omits_the_cap(tmp_path):
+    with patch("subprocess.run", return_value=_completed(returncode=0)) as mock_run:
+        transcode_to_hevc(tmp_path / "in.mkv", tmp_path / "out.mkv", cq=28)
+    args = mock_run.call_args[0][0]
+    assert "-maxrate" not in args
+
+
+def test_transcode_to_hevc_cq_mode_defaults_cq_when_not_given(tmp_path):
+    with patch("subprocess.run", return_value=_completed(returncode=0)) as mock_run:
+        transcode_to_hevc(tmp_path / "in.mkv", tmp_path / "out.mkv")
+    args = mock_run.call_args[0][0]
+    assert "-cq" in args and str(DEFAULT_CQ) in args
+
+
+def test_compute_cq_maxrate_bps_is_a_fraction_of_source_average_bitrate():
+    # 1,000,000 bytes over 10s = 800,000 bps average; ratio 0.9 -> 720,000.
+    maxrate = compute_cq_maxrate_bps(total_size_bytes=1_000_000, duration_seconds=10.0)
+    assert maxrate == 720_000
+
+
+def test_parse_cq_reads_a_valid_override():
+    assert parse_cq("20") == 20
+
+
+def test_parse_cq_falls_back_to_default_on_missing_blank_or_non_numeric():
+    assert parse_cq(None) == DEFAULT_CQ
+    assert parse_cq("") == DEFAULT_CQ
+    assert parse_cq("not a number") == DEFAULT_CQ
+
+
+def test_parse_cq_falls_back_to_default_on_out_of_range():
+    assert parse_cq("0") == DEFAULT_CQ
+    assert parse_cq("-5") == DEFAULT_CQ
+    assert parse_cq("52") == DEFAULT_CQ
 
 
 def test_transcode_to_hevc_reports_timeout_as_transient(tmp_path):

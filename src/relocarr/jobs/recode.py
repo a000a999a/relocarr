@@ -45,6 +45,7 @@ def process_recode_job(
     job: sqlite3.Row,
     *,
     safety_margin: float,
+    cq: int = transcode.DEFAULT_CQ,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
 ) -> None:
@@ -60,6 +61,13 @@ def process_recode_job(
     verify_transcode passes (duration match, output codec is hevc, output
     not larger than the source) -- "zero data loss" still outranks
     "smaller file" every time, it's just reported instead of hidden.
+
+    Sizing strategy depends on the source codec: AV1 keeps the
+    nonvideo-byte-footprint bitrate budget (tuned around AV1's specific
+    audio/subtitle footprint quirk -- see compute_bitrate_budget); any
+    other non-HEVC codec uses CQ mode instead, since that budget math
+    doesn't generalize. Either way, verify_transcode is the one gate that
+    actually decides pass/fail.
     """
     conn.execute("UPDATE recode_jobs SET status = 'RUNNING' WHERE id = ?", (job["id"],))
     conn.commit()
@@ -67,6 +75,14 @@ def process_recode_job(
     source = Path(job["path"])
     if not source.is_file():
         _finish(conn, job["id"], "FAILED", error="file no longer exists")
+        return
+
+    codec = transcode.get_video_codec(source, ffprobe_bin=ffprobe_bin)
+    if codec is None:
+        _finish(conn, job["id"], "FAILED", error="could not determine video codec")
+        return
+    if codec == "hevc":
+        _finish(conn, job["id"], "FAILED", error="already HEVC -- not eligible for recode")
         return
 
     probe = transcode.hevc_nvenc_available(ffmpeg_bin=ffmpeg_bin)
@@ -79,20 +95,26 @@ def process_recode_job(
         _finish(conn, job["id"], "FAILED", error="could not read duration")
         return
 
-    nonvideo_bytes = transcode.measure_nonvideo_bytes(source, ffmpeg_bin=ffmpeg_bin)
-    if nonvideo_bytes is None:
-        _finish(conn, job["id"], "FAILED", error="could not measure non-video stream size")
-        return
-
-    budget = transcode.compute_bitrate_budget(
-        total_size_bytes=source.stat().st_size,
-        nonvideo_bytes=nonvideo_bytes,
-        duration_seconds=duration,
-        safety_margin=safety_margin,
-    )
-
     temp_dest = source.with_name(f".{source.name}.recoding.mkv")
-    result = transcode.transcode_to_hevc(source, temp_dest, budget, ffmpeg_bin=ffmpeg_bin)
+    if codec == "av1":
+        nonvideo_bytes = transcode.measure_nonvideo_bytes(source, ffmpeg_bin=ffmpeg_bin)
+        if nonvideo_bytes is None:
+            _finish(conn, job["id"], "FAILED", error="could not measure non-video stream size")
+            return
+        budget = transcode.compute_bitrate_budget(
+            total_size_bytes=source.stat().st_size,
+            nonvideo_bytes=nonvideo_bytes,
+            duration_seconds=duration,
+            safety_margin=safety_margin,
+        )
+        result = transcode.transcode_to_hevc(source, temp_dest, budget, ffmpeg_bin=ffmpeg_bin)
+    else:
+        maxrate_bps = transcode.compute_cq_maxrate_bps(
+            total_size_bytes=source.stat().st_size, duration_seconds=duration
+        )
+        result = transcode.transcode_to_hevc(
+            source, temp_dest, cq=cq, maxrate_bps=maxrate_bps, ffmpeg_bin=ffmpeg_bin
+        )
     if not result.ok:
         temp_dest.unlink(missing_ok=True)
         _finish(conn, job["id"], "FAILED", error=result.error)
@@ -134,7 +156,8 @@ def _process_one_queued_job(db_path: Path) -> None:
         if job is None:
             return
         safety_margin = transcode.parse_safety_margin(settings_rows.get("transcode_safety_margin"))
-        process_recode_job(conn, job, safety_margin=safety_margin)
+        cq = transcode.parse_cq(settings_rows.get("recode_cq"))
+        process_recode_job(conn, job, safety_margin=safety_margin, cq=cq)
 
 
 async def run_recode_queue_forever(db_path: Path, stop_event: asyncio.Event) -> None:

@@ -55,6 +55,39 @@ def test_process_recode_job_fails_when_file_missing(db_path, tmp_path):
     assert "no longer exists" in job["error"]
 
 
+def test_process_recode_job_fails_when_codec_cannot_be_determined(db_path, tmp_path):
+    app_id = _insert_app(db_path)
+    source = tmp_path / "movie.mkv"
+    source.write_bytes(b"not a real video file")
+    job_id = _insert_recode_job(db_path, app_id, source, source.stat().st_size)
+
+    with patch("relocarr.transfer.transcode.get_video_codec", return_value=None):
+        with session(db_path) as conn:
+            job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
+            process_recode_job(conn, job, safety_margin=0.85)
+
+    job = _get_recode_job(db_path, job_id)
+    assert job["status"] == "FAILED"
+    assert "could not determine video codec" in job["error"]
+
+
+def test_process_recode_job_fails_when_source_already_hevc(db_path, tmp_path):
+    app_id = _insert_app(db_path)
+    source = tmp_path / "movie.mkv"
+    source.write_bytes(b"fake hevc data")
+    job_id = _insert_recode_job(db_path, app_id, source, source.stat().st_size)
+
+    with patch("relocarr.transfer.transcode.get_video_codec", return_value="hevc"):
+        with session(db_path) as conn:
+            job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
+            process_recode_job(conn, job, safety_margin=0.85)
+
+    job = _get_recode_job(db_path, job_id)
+    assert job["status"] == "FAILED"
+    assert "already HEVC" in job["error"]
+    assert source.read_bytes() == b"fake hevc data"  # untouched
+
+
 def test_process_recode_job_fails_when_no_usable_nvenc(db_path, tmp_path):
     app_id = _insert_app(db_path)
     source = tmp_path / "movie.mkv"
@@ -62,6 +95,8 @@ def test_process_recode_job_fails_when_no_usable_nvenc(db_path, tmp_path):
     job_id = _insert_recode_job(db_path, app_id, source, source.stat().st_size)
 
     with patch(
+        "relocarr.transfer.transcode.get_video_codec", return_value="av1"
+    ), patch(
         "relocarr.transfer.transcode.hevc_nvenc_available",
         return_value=ProbeResult(ok=False, error="no GPU found"),
     ):
@@ -83,6 +118,8 @@ def test_process_recode_job_fails_on_verification_failure(db_path, tmp_path):
     budget = BitrateBudget(video_bps=1000, maxrate_bps=1300, bufsize_bps=2000)
 
     with patch(
+        "relocarr.transfer.transcode.get_video_codec", return_value="av1"
+    ), patch(
         "relocarr.transfer.transcode.hevc_nvenc_available", return_value=ProbeResult(ok=True)
     ), patch("relocarr.transfer.transcode.probe_duration_seconds", return_value=10.0), patch(
         "relocarr.transfer.transcode.measure_nonvideo_bytes", return_value=10
@@ -112,11 +149,13 @@ def test_process_recode_job_replaces_source_and_records_new_size_on_success(db_p
     job_id = _insert_recode_job(db_path, app_id, source, source.stat().st_size)
     budget = BitrateBudget(video_bps=1000, maxrate_bps=1300, bufsize_bps=2000)
 
-    def fake_transcode(src, dest, budget, **kwargs):
+    def fake_transcode(src, dest, budget=None, **kwargs):
         Path(dest).write_bytes(b"smaller hevc data")
         return TranscodeResult(ok=True)
 
     with patch(
+        "relocarr.transfer.transcode.get_video_codec", return_value="av1"
+    ), patch(
         "relocarr.transfer.transcode.hevc_nvenc_available", return_value=ProbeResult(ok=True)
     ), patch("relocarr.transfer.transcode.probe_duration_seconds", return_value=10.0), patch(
         "relocarr.transfer.transcode.measure_nonvideo_bytes", return_value=10
@@ -138,6 +177,44 @@ def test_process_recode_job_replaces_source_and_records_new_size_on_success(db_p
     assert source.read_bytes() == b"smaller hevc data"  # replaced in place
     # no stray temp file left behind next to the (now-replaced) source
     assert not (tmp_path / ".movie.mkv.recoding.mkv").exists()
+
+
+def test_process_recode_job_uses_cq_mode_for_non_av1_source(db_path, tmp_path):
+    app_id = _insert_app(db_path)
+    source = tmp_path / "movie.mkv"
+    source.write_bytes(b"fake h264 data, quite a bit longer than the hevc version")
+    job_id = _insert_recode_job(db_path, app_id, source, source.stat().st_size)
+
+    captured = {}
+
+    def fake_transcode(src, dest, budget=None, **kwargs):
+        captured.update(kwargs)
+        captured["budget"] = budget
+        Path(dest).write_bytes(b"smaller hevc data")
+        return TranscodeResult(ok=True)
+
+    with patch(
+        "relocarr.transfer.transcode.get_video_codec", return_value="h264"
+    ), patch(
+        "relocarr.transfer.transcode.hevc_nvenc_available", return_value=ProbeResult(ok=True)
+    ), patch("relocarr.transfer.transcode.probe_duration_seconds", return_value=10.0), patch(
+        "relocarr.transfer.transcode.measure_nonvideo_bytes"
+    ) as mock_measure_nonvideo, patch(
+        "relocarr.transfer.transcode.transcode_to_hevc", side_effect=fake_transcode
+    ), patch(
+        "relocarr.transfer.transcode.verify_transcode", return_value=TranscodeResult(ok=True)
+    ):
+        with session(db_path) as conn:
+            job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
+            process_recode_job(conn, job, safety_margin=0.85, cq=30)
+
+    job = _get_recode_job(db_path, job_id)
+    assert job["status"] == "DONE"
+    # AV1's bitrate-budget machinery is never consulted for a non-AV1 source.
+    mock_measure_nonvideo.assert_not_called()
+    assert captured["budget"] is None
+    assert captured["cq"] == 30
+    assert captured["maxrate_bps"] is not None
 
 
 def test_process_one_queued_job_skips_when_feature_disabled(db_path, tmp_path):
@@ -167,6 +244,8 @@ def test_process_one_queued_job_picks_the_oldest_queued_row(db_path, tmp_path):
     newer_id = _insert_recode_job(db_path, app_id, newer, 100)
 
     with patch(
+        "relocarr.transfer.transcode.get_video_codec", return_value="av1"
+    ), patch(
         "relocarr.transfer.transcode.hevc_nvenc_available",
         return_value=ProbeResult(ok=False, error="no GPU"),
     ):
