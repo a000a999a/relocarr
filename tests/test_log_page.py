@@ -921,9 +921,9 @@ def _enable_transcode_av1() -> None:
         conn.execute("UPDATE settings SET value = 'true' WHERE key = 'transcode_av1'")
 
 
-def test_log_recode_chip_hidden_when_feature_disabled(client):
+def test_log_av1_chip_hidden_when_feature_disabled(client):
     movie_library_cache.files = [
-        {"name": "a.mkv", "app_name": "Radarr", "size_bytes": 1000, "recode_eligible": True}
+        {"name": "a.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": True}
     ]
     movie_library_cache.scanned_at = time.time()
 
@@ -932,44 +932,42 @@ def test_log_recode_chip_hidden_when_feature_disabled(client):
     assert "GPU recode candidates" not in resp.text
 
 
-def test_log_recode_chip_shown_with_count_when_feature_enabled(client):
+def test_log_av1_chip_shown_with_count_when_feature_enabled(client):
     _enable_transcode_av1()
     movie_library_cache.files = [
-        {"name": "a.mkv", "app_name": "Radarr", "size_bytes": 1000, "recode_eligible": True},
-        {"name": "b.mkv", "app_name": "Radarr", "size_bytes": 1000, "recode_eligible": False},
+        {"name": "a.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": True},
+        {"name": "b.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": False},
     ]
     movie_library_cache.scanned_at = time.time()
 
     resp = client.get("/log")
     assert resp.status_code == 200
-    assert "1 file not HEVC (GPU recode candidates)" in resp.text
+    assert "1 file AV1-coded (GPU recode candidates)" in resp.text
 
 
-def test_log_recode_only_filters_to_just_eligible_files(client):
+def test_log_av1_only_filters_to_just_av1_coded_files(client):
     _enable_transcode_av1()
     movie_library_cache.files = [
-        {"name": "av1.mkv", "app_name": "Radarr", "size_bytes": 1000, "recode_eligible": True},
-        {"name": "hevc.mkv", "app_name": "Radarr", "size_bytes": 1000, "recode_eligible": False},
+        {"name": "av1.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": True},
+        {"name": "hevc.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": False},
     ]
     movie_library_cache.scanned_at = time.time()
 
-    resp = client.get("/log?recode_only=true")
+    resp = client.get("/log?av1_only=true")
     assert resp.status_code == 200
-    assert "Movie files eligible for GPU recode" in resp.text
+    assert "Movie files coded AV1" in resp.text
     assert "av1.mkv" in resp.text
     assert "hevc.mkv" not in resp.text
 
 
-def test_log_recode_only_with_no_matches_shows_empty_state(client):
+def test_log_av1_only_with_no_matches_shows_empty_state(client):
     _enable_transcode_av1()
-    movie_library_cache.files = [
-        {"name": "hevc.mkv", "app_name": "Radarr", "size_bytes": 1000, "recode_eligible": False}
-    ]
+    movie_library_cache.files = [{"name": "hevc.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": False}]
     movie_library_cache.scanned_at = time.time()
 
-    resp = client.get("/log?recode_only=true")
+    resp = client.get("/log?av1_only=true")
     assert resp.status_code == 200
-    assert "No GPU recode candidates found." in resp.text
+    assert "No AV1-coded movie files found." in resp.text
 
 
 def test_recode_bulk_rejected_when_feature_disabled(client, tmp_path):

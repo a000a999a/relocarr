@@ -8,7 +8,7 @@ from relocarr.config import settings as app_settings
 from relocarr.db import init_db, session
 from relocarr.library import (
     MovieLibraryCache,
-    _annotate_recode_eligibility,
+    _annotate_av1,
     find_duplicate_groups,
     find_duplicate_groups_from_plex,
     parse_title_year,
@@ -176,7 +176,7 @@ async def test_run_library_scan_forever_records_unreachable_roots(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_run_library_scan_forever_annotates_recode_eligibility_when_enabled(tmp_path, monkeypatch):
+async def test_run_library_scan_forever_annotates_av1_when_enabled(tmp_path, monkeypatch):
     db_path = tmp_path / "relocarr.db"
     init_db(db_path)
     target = tmp_path / "movies"
@@ -190,18 +190,18 @@ async def test_run_library_scan_forever_annotates_recode_eligibility_when_enable
 
     cache = MovieLibraryCache()
     stop_event = asyncio.Event()
-    with patch("relocarr.library.is_recode_eligible", return_value=True) as mock_is_eligible:
+    with patch("relocarr.library.is_av1", return_value=True) as mock_is_av1:
         task = asyncio.create_task(run_library_scan_forever(db_path, cache, stop_event))
         await asyncio.sleep(0.2)
         stop_event.set()
         await asyncio.wait_for(task, timeout=2)
 
-    mock_is_eligible.assert_called_once()
-    assert cache.files[0]["recode_eligible"] is True
+    mock_is_av1.assert_called_once()
+    assert cache.files[0]["is_av1"] is True
 
 
 @pytest.mark.asyncio
-async def test_run_library_scan_forever_skips_recode_probe_when_disabled(tmp_path, monkeypatch):
+async def test_run_library_scan_forever_skips_av1_probe_when_disabled(tmp_path, monkeypatch):
     db_path = tmp_path / "relocarr.db"
     init_db(db_path)
     target = tmp_path / "movies"
@@ -214,77 +214,77 @@ async def test_run_library_scan_forever_skips_recode_probe_when_disabled(tmp_pat
 
     cache = MovieLibraryCache()
     stop_event = asyncio.Event()
-    with patch("relocarr.library.is_recode_eligible") as mock_is_eligible:
+    with patch("relocarr.library.is_av1") as mock_is_av1:
         task = asyncio.create_task(run_library_scan_forever(db_path, cache, stop_event))
         await asyncio.sleep(0.2)
         stop_event.set()
         await asyncio.wait_for(task, timeout=2)
 
-    mock_is_eligible.assert_not_called()
-    assert "recode_eligible" not in cache.files[0]
+    mock_is_av1.assert_not_called()
+    assert "is_av1" not in cache.files[0]
 
 
-def test_annotate_recode_eligibility_probes_new_files_and_caches_result():
+def test_annotate_av1_probes_new_files_and_caches_result():
     files = [{"path": "/t/a.mkv", "mtime": 100.0, "size_bytes": 1000}]
-    recode_cache: dict = {}
-    with patch("relocarr.library.is_recode_eligible", return_value=True) as mock_is_eligible:
-        _annotate_recode_eligibility(files, recode_cache)
-    mock_is_eligible.assert_called_once()
-    assert files[0]["recode_eligible"] is True
-    assert recode_cache["/t/a.mkv"] == (100.0, 1000, True)
+    av1_cache: dict = {}
+    with patch("relocarr.library.is_av1", return_value=True) as mock_is_av1:
+        _annotate_av1(files, av1_cache)
+    mock_is_av1.assert_called_once()
+    assert files[0]["is_av1"] is True
+    assert av1_cache["/t/a.mkv"] == (100.0, 1000, True)
 
 
-def test_annotate_recode_eligibility_reuses_cache_when_unchanged():
+def test_annotate_av1_reuses_cache_when_unchanged():
     files = [{"path": "/t/a.mkv", "mtime": 100.0, "size_bytes": 1000}]
-    recode_cache = {"/t/a.mkv": (100.0, 1000, False)}
-    with patch("relocarr.library.is_recode_eligible") as mock_is_eligible:
-        _annotate_recode_eligibility(files, recode_cache)
-    mock_is_eligible.assert_not_called()
-    assert files[0]["recode_eligible"] is False
+    av1_cache = {"/t/a.mkv": (100.0, 1000, False)}
+    with patch("relocarr.library.is_av1") as mock_is_av1:
+        _annotate_av1(files, av1_cache)
+    mock_is_av1.assert_not_called()
+    assert files[0]["is_av1"] is False
 
 
-def test_annotate_recode_eligibility_reprobes_when_file_changed():
+def test_annotate_av1_reprobes_when_file_changed():
     files = [{"path": "/t/a.mkv", "mtime": 200.0, "size_bytes": 2000}]
-    recode_cache = {"/t/a.mkv": (100.0, 1000, False)}  # stale mtime/size
-    with patch("relocarr.library.is_recode_eligible", return_value=True) as mock_is_eligible:
-        _annotate_recode_eligibility(files, recode_cache)
-    mock_is_eligible.assert_called_once()
-    assert files[0]["recode_eligible"] is True
-    assert recode_cache["/t/a.mkv"] == (200.0, 2000, True)
+    av1_cache = {"/t/a.mkv": (100.0, 1000, False)}  # stale mtime/size
+    with patch("relocarr.library.is_av1", return_value=True) as mock_is_av1:
+        _annotate_av1(files, av1_cache)
+    mock_is_av1.assert_called_once()
+    assert files[0]["is_av1"] is True
+    assert av1_cache["/t/a.mkv"] == (200.0, 2000, True)
 
 
-def test_annotate_recode_eligibility_caps_probes_per_scan(monkeypatch):
-    monkeypatch.setattr("relocarr.library.MAX_RECODE_PROBES_PER_SCAN", 1)
+def test_annotate_av1_caps_probes_per_scan(monkeypatch):
+    monkeypatch.setattr("relocarr.library.MAX_AV1_PROBES_PER_SCAN", 1)
     files = [
         {"path": "/t/a.mkv", "mtime": 1.0, "size_bytes": 10},
         {"path": "/t/b.mkv", "mtime": 1.0, "size_bytes": 10},
     ]
-    recode_cache: dict = {}
-    with patch("relocarr.library.is_recode_eligible", return_value=True) as mock_is_eligible:
-        _annotate_recode_eligibility(files, recode_cache)
-    mock_is_eligible.assert_called_once()  # only the first new file this cycle
-    assert files[0]["recode_eligible"] is True
-    assert "recode_eligible" not in files[1]  # left for a later cycle to catch up
+    av1_cache: dict = {}
+    with patch("relocarr.library.is_av1", return_value=True) as mock_is_av1:
+        _annotate_av1(files, av1_cache)
+    mock_is_av1.assert_called_once()  # only the first new file this cycle
+    assert files[0]["is_av1"] is True
+    assert "is_av1" not in files[1]  # left for a later cycle to catch up
 
 
-def test_annotate_recode_eligibility_probes_largest_files_first(monkeypatch):
+def test_annotate_av1_probes_largest_files_first(monkeypatch):
     # size_bytes is already free (from scan_movie_files's own stat() calls)
     # -- a cold cache should spend its capped probe budget on the files
     # recoding actually matters for, not whatever order the directory walk
     # happened to produce.
-    monkeypatch.setattr("relocarr.library.MAX_RECODE_PROBES_PER_SCAN", 1)
+    monkeypatch.setattr("relocarr.library.MAX_AV1_PROBES_PER_SCAN", 1)
     files = [
         {"path": "/t/small.mkv", "mtime": 1.0, "size_bytes": 100},
         {"path": "/t/large.mkv", "mtime": 1.0, "size_bytes": 999_999},
     ]
-    recode_cache: dict = {}
-    with patch("relocarr.library.is_recode_eligible", return_value=True) as mock_is_eligible:
-        _annotate_recode_eligibility(files, recode_cache)
-    mock_is_eligible.assert_called_once_with(Path("/t/large.mkv"))
+    av1_cache: dict = {}
+    with patch("relocarr.library.is_av1", return_value=True) as mock_is_av1:
+        _annotate_av1(files, av1_cache)
+    mock_is_av1.assert_called_once_with(Path("/t/large.mkv"))
     # list order itself is untouched -- only probe order changed.
     assert files[0]["path"] == "/t/small.mkv"
-    assert "recode_eligible" not in files[0]
-    assert files[1]["recode_eligible"] is True
+    assert "is_av1" not in files[0]
+    assert files[1]["is_av1"] is True
 
 
 def _file(name, size_gb, app_id=1):

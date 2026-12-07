@@ -7,7 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .transfer.transcode import is_recode_eligible
+from .transfer.transcode import is_av1
 
 logger = logging.getLogger(__name__)
 
@@ -15,13 +15,16 @@ MOVIE_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".ts", ".m2t
 
 SCAN_INTERVAL_SECONDS = 600.0
 
-# Bounds how many new/changed files get a codec probe (one ffprobe
+# Bounds how many new/changed files get an AV1 codec probe (one ffprobe
 # subprocess each) in a single scan cycle -- a cold cache against a large
 # library could otherwise add tens of seconds to a scan already budgeted
 # at SCAN_TIMEOUT_SECONDS over a slow network mount. A library larger than
 # this catches up incrementally over a few 10-minute cycles instead; an
-# unprobed file just doesn't count toward the recode-opportunity total yet.
-MAX_RECODE_PROBES_PER_SCAN = 20
+# unprobed file just doesn't count toward the AV1-opportunity total yet.
+# This filter is deliberately AV1-specific, not "any non-HEVC codec" --
+# see routes.py's /log/recode-bulk, which still accepts any non-HEVC
+# source when reached via the regular size filters instead of this one.
+MAX_AV1_PROBES_PER_SCAN = 20
 
 # A real scan takes ~20s even over a slow network mount (measured). 60s gives
 # generous headroom for "just slow" without leaving a wedged mount (ping
@@ -212,19 +215,24 @@ def scan_movie_files(apps: list[sqlite3.Row]) -> tuple[list[dict], list[str]]:
     return files, unreachable_roots
 
 
-def _annotate_recode_eligibility(
-    files: list[dict], recode_cache: dict[str, tuple[float, int, bool]]
-) -> None:
-    """Mutates each file dict in place with `recode_eligible` (true for any
-    non-HEVC video codec -- see transfer/transcode.py's is_recode_eligible),
-    reusing a cached result keyed by (mtime, size) whenever a file hasn't
-    changed since it was last probed -- a codec never changes for a file
-    relocarr/Radarr writes once and never touches again, so there's no
-    reason to spend a fresh ffprobe subprocess call on it every single scan
-    cycle. Caps new probes at MAX_RECODE_PROBES_PER_SCAN per call; anything
-    left over this cycle just keeps whatever was last known (or no
-    `recode_eligible` key at all, for a genuinely never-probed file) and
-    catches up next cycle.
+def _annotate_av1(files: list[dict], av1_cache: dict[str, tuple[float, int, bool]]) -> None:
+    """Mutates each file dict in place with `is_av1`, reusing a cached
+    result keyed by (mtime, size) whenever a file hasn't changed since it
+    was last probed -- a codec never changes for a file relocarr/Radarr
+    writes once and never touches again, so there's no reason to spend a
+    fresh ffprobe subprocess call on it every single scan cycle. Caps new
+    probes at MAX_AV1_PROBES_PER_SCAN per call; anything left over this
+    cycle just keeps whatever was last known (or no `is_av1` key at all,
+    for a genuinely never-probed file) and catches up next cycle.
+
+    Deliberately AV1-specific, not "any non-HEVC codec" -- this filter
+    exists to find the real playback-device decode gap (AV1-coded files a
+    hardware-constrained device can't play), which doesn't generalize to
+    every other non-HEVC codec. A non-AV1 recode candidate is still fully
+    supported, just found via the regular size filters instead of this one
+    -- /log/recode-bulk's own is_recode_eligible() check (any non-HEVC
+    codec) is what actually gates the recode action, independent of
+    whichever filter got you to that file.
 
     New-probe candidates are spent largest-file-first (`size_bytes` is
     already known for free from scan_movie_files's own stat() calls, no
@@ -239,17 +247,17 @@ def _annotate_recode_eligibility(
     probed = 0
     for f in sorted(files, key=lambda f: f["size_bytes"], reverse=True):
         path = f["path"]
-        cached = recode_cache.get(path)
+        cached = av1_cache.get(path)
         if cached is not None and cached[0] == f["mtime"] and cached[1] == f["size_bytes"]:
-            f["recode_eligible"] = cached[2]
+            f["is_av1"] = cached[2]
             continue
-        if probed >= MAX_RECODE_PROBES_PER_SCAN:
+        if probed >= MAX_AV1_PROBES_PER_SCAN:
             if cached is not None:
-                f["recode_eligible"] = cached[2]
+                f["is_av1"] = cached[2]
             continue
-        result = is_recode_eligible(Path(path))
-        recode_cache[path] = (f["mtime"], f["size_bytes"], result)
-        f["recode_eligible"] = result
+        result = is_av1(Path(path))
+        av1_cache[path] = (f["mtime"], f["size_bytes"], result)
+        f["is_av1"] = result
         probed += 1
 
 
@@ -266,21 +274,21 @@ class MovieLibraryCache:
         self.scanned_at: float | None = None
         self.unreachable_roots: list[str] = []
         self.last_timeout_at: float | None = None
-        # path -> (mtime, size_bytes, recode_eligible) at last probe -- see
-        # _annotate_recode_eligibility. Persists across scans (reset only on
-        # process restart) so an unchanged file is never re-probed.
-        self.recode_eligible_by_path: dict[str, tuple[float, int, bool]] = {}
+        # path -> (mtime, size_bytes, is_av1) at last probe -- see
+        # _annotate_av1. Persists across scans (reset only on process
+        # restart) so an unchanged file is never re-probed.
+        self.av1_by_path: dict[str, tuple[float, int, bool]] = {}
 
 
 cache = MovieLibraryCache()
 
 
 def _scan_and_annotate(
-    apps: list[sqlite3.Row], recode_cache: dict[str, tuple[float, int, bool]], *, probe_recode: bool
+    apps: list[sqlite3.Row], av1_cache: dict[str, tuple[float, int, bool]], *, probe_av1: bool
 ) -> tuple[list[dict], list[str]]:
     files, unreachable_roots = scan_movie_files(apps)
-    if probe_recode:
-        _annotate_recode_eligibility(files, recode_cache)
+    if probe_av1:
+        _annotate_av1(files, av1_cache)
     return files, unreachable_roots
 
 
@@ -296,12 +304,10 @@ async def run_library_scan_forever(
                 transcode_row = conn.execute(
                     "SELECT value FROM settings WHERE key = 'transcode_av1'"
                 ).fetchone()
-            probe_recode = bool(transcode_row and transcode_row["value"] == "true")
+            probe_av1 = bool(transcode_row and transcode_row["value"] == "true")
             try:
                 files, unreachable_roots = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        _scan_and_annotate, apps, cache.recode_eligible_by_path, probe_recode=probe_recode
-                    ),
+                    asyncio.to_thread(_scan_and_annotate, apps, cache.av1_by_path, probe_av1=probe_av1),
                     timeout=SCAN_TIMEOUT_SECONDS,
                 )
             except TimeoutError:

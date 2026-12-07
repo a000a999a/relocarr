@@ -15,7 +15,7 @@ See [PLAN.md](PLAN.md) for the full design and the rationale behind it.
 relocarr only moves, renames, and cleans up files that your own Radarr/Sonarr setup has already imported -- it contains no media, trackers, or sources of its own, and is meant for content you already have the rights to.
 
 
-**Status: v1.7.0 — stable, running real production traffic since v0.1.0.** Every core piece
+**Status: v1.8.0 — stable, running real production traffic since v0.1.0.** Every core piece
 (webhook receiver, job state machine, removal gate, download-client watcher, scheduler, Preflight
 page, Docker image) plus the Redownload, Queue, and Library-page tooling built since the initial
 release (PLAN.md §19) is implemented, tested, and has handled real imports end to end — see
@@ -99,14 +99,16 @@ pipeline can miss:
 ### GPU recode (optional, NVIDIA GPU only)
 
 Off by default (Settings → General's "Enable GPU recode"). Nothing is transcoded automatically --
-enabling it adds a "not HEVC (GPU recode candidates)" filter to the Library page, right next to
+enabling it adds an "AV1-coded (GPU recode candidates)" filter to the Library page, right next to
 the size-based filters, and a "Recode checked files below (GPU)" action on its file table,
 alongside Redownload. Check the files you want, submit, and each one is queued and re-encoded to
-HEVC via NVIDIA NVENC in place -- useful either because your playback device can't decode the
-source codec, or as a GPU-based alternative to Redownload for shrinking a file without
-re-downloading it (handy when no smaller release exists to redownload in the first place). AV1
-sources are sized against a bitrate budget so the result never exceeds the original file's size (a
-hard, non-configurable check); any other non-HEVC source (H.264, VP9, ...) is sized instead with a
+HEVC via NVIDIA NVENC in place. The AV1 filter is a shortcut for the original motivating case --
+your playback device can decode HEVC but not AV1 -- but Recode itself isn't limited to AV1
+sources: check any other non-HEVC file from the regular size filters (e.g. an old H.264 rip) and
+it's recoded the same way, useful as a GPU-based alternative to Redownload for shrinking a file
+without re-downloading it (handy when no smaller release exists to redownload in the first
+place). AV1 sources are sized against a bitrate budget so the result never exceeds the original
+file's size (a hard, non-configurable check); any other non-HEVC source is sized instead with a
 constant-quality (CQ) encode, configurable via Settings → General's "Recode quality" -- the same
 "must not exceed original size" check still applies regardless of sizing mode. Any failure -- no
 usable GPU encoder found, the encode itself failing, or a verification mismatch -- leaves the

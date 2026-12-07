@@ -30,9 +30,12 @@
 
   <label><input type="checkbox" name="transcode_av1" {% if settings.transcode_av1 == 'true' %}checked{% endif %}> Enable GPU recode (NVIDIA NVENC only)</label>
   <p style="color: var(--text-dim); font-size: 12px; margin: 4px 0 0;">
-    Nothing is transcoded automatically -- this only makes the Library page's recode-opportunity
-    filter (any file not already HEVC-coded) and its "Recode checked files below (GPU)" action
-    available, so you pick which files to recode yourself, the same way Redownload works there.
+    Nothing is transcoded automatically -- this only makes the Library page's AV1-opportunity
+    filter and the "Recode checked files below (GPU)" action available, so you pick which files
+    to recode yourself, the same way Redownload works there. The AV1 filter is a shortcut for
+    finding files an AV1-only playback device can't decode; the Recode action itself isn't limited
+    to AV1 sources -- check any file from the regular size filters too (e.g. an old H.264 rip) and
+    it's recoded the same way, just sized with a quality target (below) instead of a bitrate budget.
     Known constraint, not a bug: requires an NVIDIA GPU with NVENC HEVC encode support and a working
     <code>nvidia-container-toolkit</code> passthrough into this container -- AMD/Intel GPU encode
     and CPU-only encode are not supported in this version. See the README's "GPU recode: known
