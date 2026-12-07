@@ -136,12 +136,19 @@ def hevc_nvenc_available(*, ffmpeg_bin: str = "ffmpeg") -> ProbeResult:
     2026-12-06: ffmpeg distinguishes "encoder exists" from "driver's
     reported NVENC API version is new enough", and only the latter check
     fails on a GPU stuck on an old/frozen driver branch.
+
+    The test frame is 160x120, not smaller -- confirmed live, 2026-12-07:
+    a 64x64 frame fails HEVC NVENC's minimum encode size ("Frame
+    dimensions are less than the minimum supported value") on this V100,
+    making every real recode job falsely report "no usable NVENC encoder"
+    even with a working GPU. 128x128 was the smallest size tested that
+    worked; 160x120 keeps margin above that boundary.
     """
     try:
         proc = subprocess.run(
             [
                 ffmpeg_bin, "-hide_banner", "-nostdin", "-y", "-f", "lavfi", "-i",
-                "color=c=black:s=64x64:d=0.1", "-c:v", "hevc_nvenc", "-f", "null", "-",
+                "color=c=black:s=160x120:d=0.1", "-c:v", "hevc_nvenc", "-f", "null", "-",
             ],
             capture_output=True, text=True, timeout=30,
         )
