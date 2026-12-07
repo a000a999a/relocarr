@@ -964,7 +964,7 @@ ever shipping to users once a real concern surfaced: auto-transcoding every AV1 
 takes the decision away from the person who actually has to live with the quality/size tradeoff,
 and conflates two different jobs (routine import vs. a deliberate "shrink this file" choice).
 Redesigned as a manual tool instead, modeled directly on the existing Redownload feature rather
-than invented from scratch: the Library page's size-breakdown line gains a parallel "AV1-coded
+than invented from scratch: the Library page's size-bucket line gains a parallel "AV1-coded
 (GPU recode candidates)" filter (`?av1_only=true`, library.py's `_annotate_av1` — see below), and
 its filtered file table (any filter, not just the AV1 one) gains a second bulk-action button,
 "Recode checked files below (GPU)", alongside Redownload — both read the same checkboxes via one
