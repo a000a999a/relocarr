@@ -32,6 +32,7 @@
     {% for a in apps %}
     <option value="{{ a.id }}" {% if filter_app_id == a.id %}selected{% endif %}>{{ a.name }}</option>
     {% endfor %}
+    <option value="GPU" {% if filter_show_gpu_only %}selected{% endif %}>GPU</option>
   </select>
   <select name="state" style="font-size: 12px;">
     <option value="">All states</option>
@@ -44,7 +45,7 @@
     <input type="checkbox" name="error_only" {% if filter_error_only %}checked{% endif %}> only with an error
   </label>
   <button type="submit" style="margin-top: 0; font-size: 12px; padding: 6px 14px;">Filter</button>
-  {% if filter_app_id or filter_state or filter_target or filter_error_only %}
+  {% if filter_app_id or filter_show_gpu_only or filter_state or filter_target or filter_error_only %}
   <a href="/jobs" style="color: var(--text-dim); font-size: 12px;">clear filters</a>
   {% endif %}
 </form>
@@ -96,6 +97,6 @@
   {% endfor %}
 </table>
 {% else %}
-<div class="card empty-state">{% if filter_app_id or filter_state or filter_target or filter_error_only %}No jobs match these filters.{% else %}No jobs yet.{% endif %}</div>
+<div class="card empty-state">{% if filter_app_id or filter_show_gpu_only or filter_state or filter_target or filter_error_only %}No jobs match these filters.{% else %}No jobs yet.{% endif %}</div>
 {% endif %}
 {% endblock %}

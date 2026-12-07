@@ -883,3 +883,19 @@ def test_jobs_filter_by_state_queued_shows_only_recode_jobs(client):
     assert resp.status_code == 200
     assert "a.mkv" in resp.text
     assert resp.text.count("<tr>") == 2  # header row + the one QUEUED recode row
+
+
+def test_jobs_filter_app_id_gpu_shows_only_recode_jobs_regardless_of_owning_app(client):
+    _insert_app_and_job("IMPORTED", target_path="/t/radarr-job.mkv")
+    app_id = _insert_app()
+    with session(app_settings.db_path) as conn:
+        conn.execute(
+            "INSERT INTO recode_jobs (app_id, path, original_size_bytes, status) VALUES (?, '/t/a.mkv', 1000, 'QUEUED')",
+            (app_id,),
+        )
+
+    resp = client.get("/jobs?app_id=GPU")
+    assert resp.status_code == 200
+    assert "a.mkv" in resp.text
+    assert "radarr-job.mkv" not in resp.text
+    assert '<option value="GPU" selected>GPU</option>' in resp.text

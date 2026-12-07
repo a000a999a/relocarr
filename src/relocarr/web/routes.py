@@ -727,8 +727,13 @@ def jobs_list(
     # Same fix as /log's log_app_id (2026-10-29): `int | None` 422s on the
     # filter form's "All apps" option (value=""), since FastAPI/Pydantic
     # won't coerce an empty string to an optional int. Parsed by hand.
+    # "GPU" is a pseudo-app, not a real apps.id -- selecting it means "only
+    # GPU recode rows", matching the GPU-is-its-own-actor framing the App
+    # column itself already uses, rather than "whichever app owns the
+    # recoded file's library" (recode_jobs.app_id's actual meaning).
     app_id_filter: int | None = None
-    if app_id:
+    show_gpu_only = app_id == "GPU"
+    if app_id and not show_gpu_only:
         try:
             app_id_filter = int(app_id)
         except ValueError:
@@ -737,22 +742,25 @@ def jobs_list(
     with session(settings.db_path) as conn:
         apps = conn.execute("SELECT * FROM apps ORDER BY name").fetchall()
 
-        query = """SELECT jobs.*, apps.name AS app_name FROM jobs
-                   JOIN apps ON apps.id = jobs.app_id WHERE 1=1"""
-        params: list = []
-        if app_id_filter:
-            query += " AND jobs.app_id = ?"
-            params.append(app_id_filter)
-        if state:
-            query += " AND jobs.state = ?"
-            params.append(state)
-        if target:
-            query += " AND jobs.target_path LIKE ?"
-            params.append(f"%{target}%")
-        if error_only:
-            query += " AND jobs.error IS NOT NULL"
-        query += " ORDER BY jobs.updated_at DESC LIMIT 200"
-        jobs = conn.execute(query, params).fetchall()
+        if show_gpu_only:
+            jobs = []
+        else:
+            query = """SELECT jobs.*, apps.name AS app_name FROM jobs
+                       JOIN apps ON apps.id = jobs.app_id WHERE 1=1"""
+            params: list = []
+            if app_id_filter:
+                query += " AND jobs.app_id = ?"
+                params.append(app_id_filter)
+            if state:
+                query += " AND jobs.state = ?"
+                params.append(state)
+            if target:
+                query += " AND jobs.target_path LIKE ?"
+                params.append(f"%{target}%")
+            if error_only:
+                query += " AND jobs.error IS NOT NULL"
+            query += " ORDER BY jobs.updated_at DESC LIMIT 200"
+            jobs = conn.execute(query, params).fetchall()
 
         recode_query = "SELECT * FROM recode_jobs WHERE 1=1"
         recode_params: list = []
@@ -808,6 +816,7 @@ def jobs_list(
             "apps": apps,
             "job_states": JOB_STATES,
             "filter_app_id": app_id_filter,
+            "filter_show_gpu_only": show_gpu_only,
             "filter_state": state,
             "filter_target": target,
             "filter_error_only": error_only,
@@ -1435,8 +1444,8 @@ def log_recode_bulk(
             )
 
         queued = 0
-        skipped_not_eligible = 0
-        skipped_missing = 0
+        skipped_not_eligible = []
+        skipped_missing = []
         for raw in paths:
             app_id_str, _, path = raw.partition("|")
             try:
@@ -1445,10 +1454,10 @@ def log_recode_bulk(
                 continue
             file_path = Path(path)
             if not file_path.is_file():
-                skipped_missing += 1
+                skipped_missing.append(file_path.name)
                 continue
             if not transcode.is_recode_eligible(file_path):
-                skipped_not_eligible += 1
+                skipped_not_eligible.append(file_path.name)
                 continue
             conn.execute(
                 "INSERT INTO recode_jobs (app_id, path, original_size_bytes) VALUES (?, ?, ?)",
@@ -1463,11 +1472,10 @@ def log_recode_bulk(
         )
     if skipped_not_eligible:
         result_parts.append(
-            f"Skipped {skipped_not_eligible} file{'s' if skipped_not_eligible != 1 else ''} "
-            "not eligible (already HEVC or unreadable)."
+            f"Skipped (already HEVC or unreadable): {', '.join(skipped_not_eligible)}."
         )
     if skipped_missing:
-        result_parts.append(f"Skipped {skipped_missing} missing file{'s' if skipped_missing != 1 else ''}.")
+        result_parts.append(f"Skipped (file no longer there): {', '.join(skipped_missing)}.")
     if not result_parts:
         result_parts.append("Nothing was queued.")
 

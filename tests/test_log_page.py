@@ -1019,7 +1019,7 @@ def test_recode_bulk_skips_an_ineligible_file(client, tmp_path):
         resp = client.post("/log/recode-bulk", data={"paths": [f"{app_id}|{source}"]})
 
     assert resp.status_code == 200
-    assert "Skipped 1 file not eligible (already HEVC or unreadable)" in resp.text
+    assert "Skipped (already HEVC or unreadable): a.mkv" in resp.text
     with session(app_settings.db_path) as conn:
         assert conn.execute("SELECT * FROM recode_jobs").fetchall() == []
 
@@ -1031,9 +1031,31 @@ def test_recode_bulk_skips_a_missing_file(client, tmp_path):
     resp = client.post("/log/recode-bulk", data={"paths": [f"{app_id}|{tmp_path / 'gone.mkv'}"]})
 
     assert resp.status_code == 200
-    assert "Skipped 1 missing file" in resp.text
+    assert "Skipped (file no longer there): gone.mkv" in resp.text
     with session(app_settings.db_path) as conn:
         assert conn.execute("SELECT * FROM recode_jobs").fetchall() == []
+
+
+def test_recode_bulk_lists_every_skipped_filename_by_reason(client, tmp_path):
+    _enable_transcode_av1()
+    app_id = _insert_app("radarr", str(tmp_path))
+    hevc_a = tmp_path / "Already Hevc A.mkv"
+    hevc_b = tmp_path / "Already Hevc B.mkv"
+    hevc_a.write_bytes(b"x")
+    hevc_b.write_bytes(b"x")
+    missing = tmp_path / "Gone.mkv"
+
+    with patch("relocarr.transfer.transcode.is_recode_eligible", return_value=False):
+        resp = client.post(
+            "/log/recode-bulk",
+            data={"paths": [f"{app_id}|{hevc_a}", f"{app_id}|{hevc_b}", f"{app_id}|{missing}"]},
+        )
+
+    assert resp.status_code == 200
+    # a user checking several files needs to know exactly which ones were
+    # skipped and why, not just a count -- confirmed live, 2026-12-07.
+    assert "Skipped (already HEVC or unreadable): Already Hevc A.mkv, Already Hevc B.mkv" in resp.text
+    assert "Skipped (file no longer there): Gone.mkv" in resp.text
 
 
 def test_duplicates_page_shows_plex_quality_when_configured(client):
