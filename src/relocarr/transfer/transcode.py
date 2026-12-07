@@ -268,6 +268,14 @@ def transcode_to_hevc(
     re-encoding them, which a bare `-c:v hevc_nvenc` would do to every
     video-type stream.
 
+    Maps only video/audio/subtitle streams (`-map 0:v? -map 0:a? -map
+    0:s?`), not a blanket `-map 0` -- confirmed live, 2026-12-07: some
+    older .mp4 sources carry an extra non-av/sub "data" stream (e.g. a
+    tx3g timed-text track filed as `bin_data`), which Matroska's muxer
+    flatly refuses ("Only audio, video, and subtitles are supported for
+    Matroska"), failing the whole job even though the actual video/audio
+    content transcodes fine.
+
     `-nostdin` is load-bearing, not decorative: confirmed live, 2026-12-06,
     that without it, a caller whose own stdin happens to be redirected
     from a file (e.g. a shell `while read ... done < somefile` loop) has
@@ -292,7 +300,7 @@ def transcode_to_hevc(
         proc = subprocess.run(
             [
                 ffmpeg_bin, "-hide_banner", "-nostdin", "-y", "-i", str(source),
-                "-map", "0", "-c", "copy", "-c:v:0", "hevc_nvenc",
+                "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-c:v:0", "hevc_nvenc",
                 "-preset", "p7", "-tune", "hq", *rc_args,
                 "-map_metadata", "0",
                 str(dest),

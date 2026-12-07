@@ -144,6 +144,11 @@ def test_transcode_to_hevc_builds_expected_ffmpeg_invocation(tmp_path):
     assert "-c" in args and "copy" in args
     assert "-c:v:0" in args and "hevc_nvenc" in args
     assert "-b:v" in args and str(budget.video_bps) in args
+    # maps only video/audio/subtitle streams, not a blanket -map 0 -- a
+    # stray non-av/sub "data" stream (e.g. tx3g timed text) would
+    # otherwise crash Matroska's muxer outright.
+    assert args.count("-map") == 3
+    assert "0:v?" in args and "0:a?" in args and "0:s?" in args
 
 
 def test_transcode_to_hevc_cq_mode_builds_expected_ffmpeg_invocation(tmp_path):
