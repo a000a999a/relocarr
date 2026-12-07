@@ -12,6 +12,17 @@ logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = 5.0
 
+# Last-resort circuit breaker only -- a legitimate encode is minutes, not
+# hours (confirmed live, 2026-12-06: ~11x realtime on a V100). This exists
+# purely so a job stuck behind a wedged/dropped NAS mount (the same class
+# of failure this project's mount-watchdog and library.py's own
+# SCAN_TIMEOUT_SECONDS already exist for) can't block every other queued
+# file forever. Python can't actually cancel a blocked syscall -- same
+# documented limitation as library.py's scan timeout -- so this only stops
+# *waiting*; the underlying thread, if genuinely stuck, leaks until the
+# mount recovers or the process restarts, it isn't killed.
+RECODE_JOB_TIMEOUT_SECONDS = 4 * 60 * 60
+
 
 def _finish(
     conn: sqlite3.Connection,
@@ -102,6 +113,30 @@ def process_recode_job(
     )
 
 
+def _process_one_queued_job(db_path: Path) -> None:
+    """Synchronous end to end -- runs entirely inside the worker thread
+    asyncio.to_thread spawns for it (see run_recode_queue_forever), so a
+    slow GPU encode, or a hung filesystem call against a dropped/wedged
+    NAS mount, never blocks the event loop serving the web UI or any
+    other background loop (scheduler ticks, library scan, etc. all
+    already follow this same to_thread pattern -- this module originally
+    didn't, a real bug caught before it ever ran against a real NAS
+    outage: every recode would otherwise have frozen the whole app for
+    its entire duration).
+    """
+    with session(db_path) as conn:
+        settings_rows = dict(conn.execute("SELECT key, value FROM settings").fetchall())
+        if settings_rows.get("transcode_av1") != "true":
+            return
+        job = conn.execute(
+            "SELECT * FROM recode_jobs WHERE status = 'QUEUED' ORDER BY created_at LIMIT 1"
+        ).fetchone()
+        if job is None:
+            return
+        safety_margin = transcode.parse_safety_margin(settings_rows.get("transcode_safety_margin"))
+        process_recode_job(conn, job, safety_margin=safety_margin)
+
+
 async def run_recode_queue_forever(db_path: Path, stop_event: asyncio.Event) -> None:
     """One queued file at a time, never concurrently -- confirmed live,
     2026-12-06: NVENC is a fixed-function pipeline whose total throughput
@@ -114,20 +149,26 @@ async def run_recode_queue_forever(db_path: Path, stop_event: asyncio.Event) -> 
     all; a QUEUED row submitted while it was on just waits, untouched,
     until it's turned back on, rather than being silently dropped or
     force-run against a GPU the user may have disabled this for.
+
+    RECODE_JOB_TIMEOUT_SECONDS bounds how long this loop waits on a single
+    job before moving on to the next queued one -- without it, one file
+    stuck behind a wedged NAS mount would silently stall every other
+    queued file behind it indefinitely.
     """
     while not stop_event.is_set():
         try:
-            with session(db_path) as conn:
-                settings_rows = dict(conn.execute("SELECT key, value FROM settings").fetchall())
-                if settings_rows.get("transcode_av1") == "true":
-                    job = conn.execute(
-                        "SELECT * FROM recode_jobs WHERE status = 'QUEUED' ORDER BY created_at LIMIT 1"
-                    ).fetchone()
-                    if job is not None:
-                        safety_margin = transcode.parse_safety_margin(
-                            settings_rows.get("transcode_safety_margin")
-                        )
-                        process_recode_job(conn, job, safety_margin=safety_margin)
+            await asyncio.wait_for(
+                asyncio.to_thread(_process_one_queued_job, db_path),
+                timeout=RECODE_JOB_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning(
+                "a GPU recode job did not finish within %ss -- possible wedged mount; "
+                "moving on to any other queued file. Its row stays RUNNING until the "
+                "underlying encode or filesystem call eventually returns on its own, "
+                "whenever that is, and records its real outcome then.",
+                RECODE_JOB_TIMEOUT_SECONDS,
+            )
         except Exception:  # noqa: BLE001 -- one failure must not kill the loop
             logger.exception("GPU recode queue processing failed")
         try:

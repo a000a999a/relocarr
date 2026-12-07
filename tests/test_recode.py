@@ -1,10 +1,16 @@
+import asyncio
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from relocarr.db import init_db, session
-from relocarr.jobs.recode import process_recode_job
+from relocarr.jobs.recode import (
+    _process_one_queued_job,
+    process_recode_job,
+    run_recode_queue_forever,
+)
 from relocarr.transfer.transcode import BitrateBudget, ProbeResult, TranscodeResult
 
 
@@ -132,3 +138,99 @@ def test_process_recode_job_replaces_source_and_records_new_size_on_success(db_p
     assert source.read_bytes() == b"smaller hevc data"  # replaced in place
     # no stray temp file left behind next to the (now-replaced) source
     assert not (tmp_path / ".movie.mkv.recoding.mkv").exists()
+
+
+def test_process_one_queued_job_skips_when_feature_disabled(db_path, tmp_path):
+    app_id = _insert_app(db_path)
+    source = tmp_path / "movie.mkv"
+    source.write_bytes(b"x" * 100)
+    job_id = _insert_recode_job(db_path, app_id, source, 100)
+    # transcode_av1 defaults to 'false' -- left as-is.
+
+    with patch("relocarr.transfer.transcode.hevc_nvenc_available") as mock_probe:
+        _process_one_queued_job(db_path)
+
+    mock_probe.assert_not_called()
+    assert _get_recode_job(db_path, job_id)["status"] == "QUEUED"
+
+
+def test_process_one_queued_job_picks_the_oldest_queued_row(db_path, tmp_path):
+    app_id = _insert_app(db_path)
+    with session(db_path) as conn:
+        conn.execute("UPDATE settings SET value = 'true' WHERE key = 'transcode_av1'")
+
+    older = tmp_path / "older.mkv"
+    newer = tmp_path / "newer.mkv"
+    older.write_bytes(b"x" * 100)
+    newer.write_bytes(b"x" * 100)
+    older_id = _insert_recode_job(db_path, app_id, older, 100)
+    newer_id = _insert_recode_job(db_path, app_id, newer, 100)
+
+    with patch(
+        "relocarr.transfer.transcode.hevc_nvenc_available",
+        return_value=ProbeResult(ok=False, error="no GPU"),
+    ):
+        _process_one_queued_job(db_path)
+
+    # Only the older row was touched -- one tick processes exactly one job.
+    assert _get_recode_job(db_path, older_id)["status"] == "FAILED"
+    assert _get_recode_job(db_path, newer_id)["status"] == "QUEUED"
+
+
+@pytest.mark.asyncio
+async def test_run_recode_queue_forever_does_not_block_the_event_loop(tmp_path, monkeypatch):
+    # Regression test: process_recode_job originally ran straight on the
+    # event loop instead of in a worker thread (asyncio.to_thread) -- every
+    # GPU recode, or a hang against a wedged NAS mount, would have frozen
+    # the entire web UI and every other background loop for its whole
+    # duration. A synchronous time.sleep() standing in for a slow/stuck
+    # job must NOT stall a concurrently-running heartbeat coroutine.
+    db_path = tmp_path / "relocarr.db"
+    init_db(db_path)
+
+    def _blocking_job(_db_path):
+        time.sleep(0.3)
+
+    monkeypatch.setattr("relocarr.jobs.recode._process_one_queued_job", _blocking_job)
+    monkeypatch.setattr("relocarr.jobs.recode.POLL_INTERVAL_SECONDS", 10.0)
+
+    heartbeats = []
+
+    async def _heartbeat():
+        for _ in range(20):
+            heartbeats.append(time.monotonic())
+            await asyncio.sleep(0.01)
+
+    stop_event = asyncio.Event()
+    task = asyncio.create_task(run_recode_queue_forever(db_path, stop_event))
+    await _heartbeat()
+    stop_event.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    # If the blocking job had run on the event loop itself, no heartbeat
+    # could have been recorded during its ~0.3s sleep -- there'd be one
+    # gap far larger than the 0.01s interval. With to_thread, the gaps
+    # stay small throughout.
+    gaps = [b - a for a, b in zip(heartbeats, heartbeats[1:])]
+    assert max(gaps) < 0.2
+
+
+@pytest.mark.asyncio
+async def test_run_recode_queue_forever_moves_on_after_a_job_times_out(tmp_path, monkeypatch):
+    db_path = tmp_path / "relocarr.db"
+    init_db(db_path)
+    monkeypatch.setattr("relocarr.jobs.recode.RECODE_JOB_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr("relocarr.jobs.recode.POLL_INTERVAL_SECONDS", 10.0)
+
+    def _hangs(_db_path):
+        time.sleep(2)  # far longer than the patched 0.05s timeout
+
+    monkeypatch.setattr("relocarr.jobs.recode._process_one_queued_job", _hangs)
+
+    stop_event = asyncio.Event()
+    task = asyncio.create_task(run_recode_queue_forever(db_path, stop_event))
+    await asyncio.sleep(0.2)  # long enough for the timeout to fire and the loop to keep going
+    stop_event.set()
+    await asyncio.wait_for(task, timeout=2)
+    # Reaching here at all (not hanging the test itself) proves the loop
+    # stopped waiting on the stuck job instead of blocking forever on it.
