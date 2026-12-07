@@ -243,11 +243,11 @@
 <h1 style="font-size: 16px; margin: 24px 0 12px;">Recent recodes (GPU)</h1>
 {% if recode_jobs %}
 <table>
-  <tr><th>Time</th><th>App</th><th>File</th><th>Status</th><th>Original</th><th>New</th><th>Saved</th><th>Error</th></tr>
+  <tr><th>Time</th><th>Via</th><th>File</th><th>Status</th><th>Original</th><th>New</th><th>Saved</th><th>Error</th></tr>
   {% for r in recode_jobs %}
   <tr>
     <td style="font-size: 12px; white-space: nowrap;">{{ r.created_at[:19].replace("T", " ") }}</td>
-    <td>{{ r.app_name }}</td>
+    <td>GPU</td>
     <td style="font-size: 12px;">
       {{ (r.new_path or r.path).split("/")[-1] }}
       {% if r.new_path and r.new_path != r.path %}

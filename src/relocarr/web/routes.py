@@ -946,9 +946,7 @@ def transfer_log(
         entries = conn.execute(entries_query, entries_params).fetchall()
 
         recode_jobs = conn.execute(
-            """SELECT recode_jobs.*, apps.name AS app_name FROM recode_jobs
-               JOIN apps ON apps.id = recode_jobs.app_id
-               ORDER BY recode_jobs.created_at DESC LIMIT 50"""
+            """SELECT * FROM recode_jobs ORDER BY created_at DESC LIMIT 50"""
         ).fetchall()
 
     transcode_av1_enabled = bool(transcode_row and transcode_row["value"] == "true")
