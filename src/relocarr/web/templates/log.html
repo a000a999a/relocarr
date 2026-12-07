@@ -7,8 +7,10 @@
   Your movie library and transfer history: browse what's actually on disk by size below, see each
   file's Plex poster (linked to its page in Plex, when Plex is connected -- Settings &rarr; Plex)
   and the date it landed, and trigger a Redownload to replace an oversized file with a smaller one
-  at the same quality. The "Recent transfers" table at the bottom is a history of finished
-  transfers (success, failed, or skipped) -- for work still in progress, see the Queue page.
+  at the same quality -- or, if enabled (Settings &rarr; General), a GPU recode to shrink an
+  AV1-coded file in place instead, without re-downloading anything. The "Recent transfers" table
+  at the bottom is a history of finished transfers (success, failed, or skipped); "Recent recodes"
+  below that is the same for GPU recode jobs -- for work still in progress, see the Queue page.
 </p>
 
 <p style="margin: 0 0 16px;">
@@ -36,7 +38,10 @@
       {% for b in size_buckets %}
         <a href="/log?min_gb={{ b.gb }}{% if b.upper_gb %}&max_gb={{ b.upper_gb }}{% endif %}" style="color: var(--accent);{% if min_gb == b.gb and max_gb == b.upper_gb %} font-weight: 700;{% endif %}">{{ b.count }} file{{ "s" if b.count != 1 else "" }} {% if b.upper_gb %}{{ b.gb }}-{{ b.upper_gb }} GB{% else %}&gt; {{ b.gb }} GB{% endif %}</a>{% if not loop.last %} &middot; {% endif %}
       {% endfor %}
-      {% if min_gb is not none %}
+      {% if transcode_av1_enabled %}
+        &middot; <a href="/log?av1_only=true" style="color: var(--accent);{% if av1_only %} font-weight: 700;{% endif %}">{{ av1_count }} file{{ "s" if av1_count != 1 else "" }} AV1-coded (GPU recode candidates)</a>
+      {% endif %}
+      {% if min_gb is not none or av1_only %}
         &middot; <a href="/log" style="color: var(--text-dim);">clear filter</a>
       {% endif %}
     {% else %}
@@ -57,19 +62,25 @@
 {% endif %}
 
 {% if filtered_movie_files is not none %}
-<h1 style="font-size: 16px; margin-bottom: 12px;">Movie files {% if max_gb %}{{ min_gb }}-{{ max_gb }} GB{% else %}&gt; {{ min_gb }} GB{% endif %}</h1>
+<h1 style="font-size: 16px; margin-bottom: 12px;">
+  {% if av1_only %}Movie files coded AV1{% elif max_gb %}Movie files {{ min_gb }}-{{ max_gb }} GB{% else %}Movie files &gt; {{ min_gb }} GB{% endif %}
+</h1>
 {% if filtered_movie_files %}
-<form id="bulk-redownload-form" method="post" action="/log/redownload-bulk" style="display: flex; gap: 8px; align-items: center; margin: 0 0 8px; flex-wrap: wrap;">
-  <input type="hidden" name="min_gb" value="{{ min_gb }}">
+<form id="bulk-actions-form" method="post" action="/log/redownload-bulk" style="display: flex; gap: 8px; align-items: center; margin: 0 0 8px; flex-wrap: wrap;">
+  {% if min_gb is not none %}<input type="hidden" name="min_gb" value="{{ min_gb }}">{% endif %}
   {% if max_gb %}<input type="hidden" name="max_gb" value="{{ max_gb }}">{% endif %}
+  {% if av1_only %}<input type="hidden" name="av1_only" value="true">{% endif %}
   <select name="quality_profile_id" style="font-size: 12px;">
     <option value="">keep current where possible</option>
     {% for p in filtered_movie_files[0].quality_profiles %}
     <option value="{{ p.id }}">{{ p.name }}</option>
     {% endfor %}
   </select>
-  <button type="submit" style="font-size: 12px;">Redownload checked files below</button>
-  <span id="bulk-redownload-hint" style="color: var(--text-dim); font-size: 11px;">check the files below you want, then submit -- nothing is redownloaded if nothing's checked</span>
+  <button type="submit" formaction="/log/redownload-bulk" style="font-size: 12px;">Redownload checked files below</button>
+  {% if transcode_av1_enabled %}
+  <button type="submit" formaction="/log/recode-bulk" style="font-size: 12px;">Recode checked files below (GPU)</button>
+  {% endif %}
+  <span id="bulk-redownload-hint" style="color: var(--text-dim); font-size: 11px;">check the files below you want, then submit -- nothing happens if nothing's checked</span>
   <span id="bulk-redownload-status" style="color: var(--text-dim); font-size: 11px; display: none;"></span>
 </form>
 <script>
@@ -80,43 +91,50 @@
     // the meantime, indistinguishable from having frozen. base.html's own
     // generic submit handler already disables the button; this adds the
     // actual "why is nothing happening" explanation, scoped to this one
-    // form since it's the slow one, not applied app-wide.
-    var form = document.getElementById("bulk-redownload-form");
+    // form since it's the slow one, not applied app-wide. The GPU recode
+    // button shares the same form/checkboxes and is at least as slow
+    // (minutes per file, queued -- see jobs/recode.py), so the same
+    // generic wording covers it too.
+    var form = document.getElementById("bulk-actions-form");
     var hint = document.getElementById("bulk-redownload-hint");
     var status = document.getElementById("bulk-redownload-status");
     if (!form || !hint || !status) return;
     form.addEventListener("submit", function () {
       var checked = document.querySelectorAll(
-        'input[type="checkbox"][form="bulk-redownload-form"]:checked'
+        'input[type="checkbox"][form="bulk-actions-form"]:checked'
       ).length;
       if (checked === 0) return; // nothing submitted -- let the server's own message show instead
       hint.style.display = "none";
       status.textContent =
         "Working through " + checked + " checked file" + (checked === 1 ? "" : "s") +
-        " -- each may need a live release search against your indexers, so this can take a " +
-        "few minutes. Don't close this page.";
+        " -- this can take a few minutes. Don't close this page.";
       status.style.display = "inline";
     });
   })();
 </script>
 <p style="margin: 0 0 12px; color: var(--text-dim); font-size: 12px;">
-  Every action here only ever grabs a release that's genuinely smaller than the current file -- if nothing
-  smaller turns up, nothing is downloaded. "Redownload" deletes a file Radarr still tracks and replaces it.
-  "Re-monitor &amp; search" is for a movie relocarr (or you) already finished with -- Radarr lost track of the
-  file, so there's nothing to delete, just a fresh search. "Add &amp; search" is for a file Radarr has never
-  heard of -- it looks the title up and adds it, same as Radarr's own Add New screen. A quality profile picked
-  here (or left blank to keep the current one) narrows which releases are even considered -- see Settings
-  &rarr; Quality &rarr; Quality Definitions in Radarr for the size caps a profile's qualities carry. Once a
-  smaller file lands, any old larger file sharing the same title/year gets removed automatically. Rows with an
-  unparseable filename have no checkbox -- there's nothing reliable to act on.
+  Every Redownload action here only ever grabs a release that's genuinely smaller than the current file -- if
+  nothing smaller turns up, nothing is downloaded. "Redownload" deletes a file Radarr still tracks and replaces
+  it. "Re-monitor &amp; search" is for a movie relocarr (or you) already finished with -- Radarr lost track of
+  the file, so there's nothing to delete, just a fresh search. "Add &amp; search" is for a file Radarr has
+  never heard of -- it looks the title up and adds it, same as Radarr's own Add New screen. A quality profile
+  picked here (or left blank to keep the current one) narrows which releases are even considered -- see
+  Settings &rarr; Quality &rarr; Quality Definitions in Radarr for the size caps a profile's qualities carry.
+  Once a smaller file lands, any old larger file sharing the same title/year gets removed automatically.
+  {% if transcode_av1_enabled %}
+  "Recode checked files below (GPU)" queues each checked file for an in-place NVIDIA NVENC re-encode to HEVC
+  instead -- skips anything that isn't actually AV1-coded, and never replaces the original unless the result
+  is verified smaller, same duration, and really HEVC; see "Recent recodes" below for progress and results.
+  {% endif %}
+  Rows with an unparseable filename have no Redownload option, but can still be checked for Recode.
 </p>
 <table style="margin-bottom: 24px;">
   <tr><th><input type="checkbox" class="select-all" title="select all"></th><th></th><th>App</th><th>File</th><th>Size</th><th>Length</th><th>Created</th><th>Action</th></tr>
   {% for f in filtered_movie_files %}
   <tr>
     <td>
-      {% if f.redownload_action != 'unknown' %}
-      <input type="checkbox" name="paths" value="{{ f.app_id }}|{{ f.path }}" form="bulk-redownload-form">
+      {% if f.redownload_action != 'unknown' or transcode_av1_enabled %}
+      <input type="checkbox" name="paths" value="{{ f.app_id }}|{{ f.path }}" form="bulk-actions-form">
       {% endif %}
     </td>
     <td>
@@ -144,8 +162,9 @@
         <input type="hidden" name="path" value="{{ f.path }}">
         <input type="hidden" name="name" value="{{ f.name }}">
         <input type="hidden" name="size_bytes" value="{{ f.size_bytes }}">
-        <input type="hidden" name="min_gb" value="{{ min_gb }}">
+        {% if min_gb is not none %}<input type="hidden" name="min_gb" value="{{ min_gb }}">{% endif %}
         {% if max_gb %}<input type="hidden" name="max_gb" value="{{ max_gb }}">{% endif %}
+        {% if av1_only %}<input type="hidden" name="av1_only" value="true">{% endif %}
         <select name="quality_profile_id" style="font-size: 11px;">
           <option value="">{% if f.redownload_action == 'add' %}choose a profile{% else %}keep current{% endif %}</option>
           {% for p in f.quality_profiles %}
@@ -165,7 +184,7 @@
   {% endfor %}
 </table>
 {% else %}
-<div class="card empty-state" style="margin-bottom: 24px;">No movie files in that size range.</div>
+<div class="card empty-state" style="margin-bottom: 24px;">{% if av1_only %}No AV1-coded movie files found.{% else %}No movie files in that size range.{% endif %}</div>
 {% endif %}
 {% endif %}
 
@@ -215,5 +234,38 @@
 </table>
 {% else %}
 <div class="card empty-state">{% if filter_log_app_id or filter_log_state or filter_log_error_only %}No transfers match these filters.{% else %}No completed transfers yet.{% endif %}</div>
+{% endif %}
+
+{% if transcode_av1_enabled %}
+<h1 style="font-size: 16px; margin: 24px 0 12px;">Recent recodes (GPU)</h1>
+{% if recode_jobs %}
+<table>
+  <tr><th>Time</th><th>App</th><th>File</th><th>Status</th><th>Original</th><th>New</th><th>Saved</th><th>Error</th></tr>
+  {% for r in recode_jobs %}
+  <tr>
+    <td style="font-size: 12px; white-space: nowrap;">{{ r.created_at[:19].replace("T", " ") }}</td>
+    <td>{{ r.app_name }}</td>
+    <td style="font-size: 12px;">{{ r.path.split("/")[-1] }}</td>
+    <td>
+      {% if r.status == 'DONE' %}
+        <span class="badge" style="background: #2e7d32;">Done</span>
+      {% elif r.status == 'FAILED' %}
+        <span class="badge" style="background: var(--btn-danger);">Failed</span>
+      {% elif r.status == 'RUNNING' %}
+        <span class="badge" style="background: var(--accent);">Running</span>
+      {% else %}
+        <span class="badge" style="background: var(--text-dim);">Queued</span>
+      {% endif %}
+    </td>
+    <td>{{ (r.original_size_bytes / (1024**3)) | round(2) }} GB</td>
+    <td>{% if r.new_size_bytes %}{{ (r.new_size_bytes / (1024**3)) | round(2) }} GB{% else %}&mdash;{% endif %}</td>
+    <td>{% if r.new_size_bytes %}{{ (100 - (r.new_size_bytes / r.original_size_bytes * 100)) | round(1) }}%{% else %}&mdash;{% endif %}</td>
+    <td style="font-size: 12px; color: var(--btn-danger);">{{ r.error or "" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<div class="card empty-state">No GPU recode jobs yet -- check the AV1-coded files filter above to queue some.</div>
+{% endif %}
 {% endif %}
 {% endblock %}

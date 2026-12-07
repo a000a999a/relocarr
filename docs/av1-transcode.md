@@ -1,6 +1,6 @@
-# AV1 transcode: GPU passthrough and the custom-ffmpeg fallback
+# GPU recode: GPU passthrough and the custom-ffmpeg fallback
 
-See the README's "AV1 transcode" section and PLAN.md §19 for what this feature does and its full
+See the README's "GPU recode" section and PLAN.md §19 for what this feature does and its full
 list of known constraints. This document covers two things: wiring GPU passthrough into Docker,
 and the fallback recipe for a GPU whose driver is too old for the ffmpeg already in the image.
 

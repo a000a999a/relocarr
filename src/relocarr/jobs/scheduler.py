@@ -11,7 +11,6 @@ from ..clients.base import DownloadClient
 from ..clients.transmission import TransmissionClient
 from ..clients.watcher import seal_completed_downloads
 from ..db import session
-from ..transfer.transcode import SAFETY_MARGIN_DEFAULT
 from .worker import run_once
 
 logger = logging.getLogger(__name__)
@@ -29,8 +28,6 @@ def run_app_tick(
     verify_mode: str,
     dry_run: bool = False,
     bwlimit_mbps: int | None = None,
-    transcode_av1: bool = False,
-    transcode_safety_margin: float = 0.85,
 ) -> None:
     """One app's worth of a job-processing tick: advance every job one step
     (Section 5). Sealing (Section 4 phase A) used to run as the first step
@@ -49,10 +46,6 @@ def run_app_tick(
     driving them, and a user may point several apps at the same
     RAM-constrained destination. See `_bwlimit_mbps`/copier.py's
     `rsync_copy` for where the value comes from and why it exists.
-
-    `transcode_av1`/`transcode_safety_margin` are likewise global -- an
-    NVIDIA GPU encoder is a host-level resource, not something that
-    differs per *arr app. See jobs/machine.py's advance_transcode.
     """
     run_once(
         conn,
@@ -63,8 +56,6 @@ def run_app_tick(
         verify_mode=verify_mode,
         dry_run=dry_run,
         bwlimit_mbps=bwlimit_mbps,
-        transcode_av1=transcode_av1,
-        transcode_safety_margin=transcode_safety_margin,
     )
 
 
@@ -116,21 +107,6 @@ def _bwlimit_mbps(settings_rows: dict[str, str]) -> int | None:
         return None
 
 
-def _transcode_safety_margin(settings_rows: dict[str, str]) -> float:
-    """Parses Settings -> General's AV1 transcode safety margin. Same
-    defensive-parse-on-every-read pattern as _bwlimit_mbps: falls back to
-    the module default rather than ever letting a bad/missing value reach
-    compute_bitrate_budget, where an out-of-range value could produce a
-    budget that violates the "output must not exceed source size"
-    requirement this feature exists to satisfy.
-    """
-    try:
-        value = float(settings_rows.get("transcode_safety_margin", ""))
-        return value if 0.0 < value <= 1.0 else SAFETY_MARGIN_DEFAULT
-    except (TypeError, ValueError):
-        return SAFETY_MARGIN_DEFAULT
-
-
 def _build_download_client(db_path: Path, app_id: int) -> DownloadClient | None:
     with session(db_path) as conn:
         dc_row = conn.execute(
@@ -154,8 +130,6 @@ def _tick(db_path: Path) -> None:
     verify_mode = settings_rows.get("verify_mode", "size")
     dry_run = settings_rows.get("dry_run", "true") == "true"
     bwlimit_mbps = _bwlimit_mbps(settings_rows)
-    transcode_av1 = settings_rows.get("transcode_av1", "false") == "true"
-    transcode_safety_margin = _transcode_safety_margin(settings_rows)
 
     for app in apps:
         arr_client = arr.make_app(app["kind"], app["base_url"], app["api_key"])
@@ -173,8 +147,6 @@ def _tick(db_path: Path) -> None:
                     verify_mode=verify_mode,
                     dry_run=dry_run,
                     bwlimit_mbps=bwlimit_mbps,
-                    transcode_av1=transcode_av1,
-                    transcode_safety_margin=transcode_safety_margin,
                 )
         except Exception:  # noqa: BLE001 -- one app's failure must not stop the others
             logger.exception("scheduler tick failed for app %r", app["name"])

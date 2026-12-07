@@ -43,6 +43,21 @@ class TranscodeResult:
     transient: bool = False
 
 
+def parse_safety_margin(raw: str | None, *, default: float = SAFETY_MARGIN_DEFAULT) -> float:
+    """Defensive parse of Settings -> General's safety-margin value, same
+    pattern as scheduler.py's own settings parsers (e.g. _bwlimit_mbps):
+    falls back to the module default rather than ever letting a bad/missing
+    value reach compute_bitrate_budget, where an out-of-range value could
+    produce a budget that violates the "output must not exceed source size"
+    requirement this feature exists to satisfy.
+    """
+    try:
+        value = float(raw)
+        return value if 0.0 < value <= 1.0 else default
+    except (TypeError, ValueError):
+        return default
+
+
 def is_av1(path: Path, *, ffprobe_bin: str = "ffprobe") -> bool:
     """True if the primary (index 0) video stream is AV1-coded. The only
     question this feature currently asks -- see README's known-constraints

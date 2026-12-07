@@ -1,10 +1,12 @@
 from unittest.mock import patch
 
 from relocarr.transfer.transcode import (
+    SAFETY_MARGIN_DEFAULT,
     BitrateBudget,
     compute_bitrate_budget,
     hevc_nvenc_available,
     is_av1,
+    parse_safety_margin,
     transcode_to_hevc,
     verify_transcode,
 )
@@ -182,3 +184,22 @@ def test_verify_transcode_passes_when_everything_checks_out(tmp_path):
         result = verify_transcode(source, dest)
 
     assert result.ok, result.error
+
+
+def test_parse_safety_margin_reads_a_valid_override():
+    assert parse_safety_margin("0.9") == 0.9
+
+
+def test_parse_safety_margin_falls_back_to_default_on_missing_blank_or_non_numeric():
+    assert parse_safety_margin(None) == SAFETY_MARGIN_DEFAULT
+    assert parse_safety_margin("") == SAFETY_MARGIN_DEFAULT
+    assert parse_safety_margin("not a number") == SAFETY_MARGIN_DEFAULT
+
+
+def test_parse_safety_margin_falls_back_to_default_on_out_of_range():
+    # Zero or negative would zero out (or invert) the video bitrate budget;
+    # above 1.0 would let compute_bitrate_budget size the output past the
+    # source file -- the exact thing this setting exists to prevent.
+    assert parse_safety_margin("0") == SAFETY_MARGIN_DEFAULT
+    assert parse_safety_margin("-0.5") == SAFETY_MARGIN_DEFAULT
+    assert parse_safety_margin("1.5") == SAFETY_MARGIN_DEFAULT

@@ -12,6 +12,7 @@ from .disk_health import cache as disk_space_cache
 from .disk_health import folder_usage_cache
 from .disk_health import run_disk_space_check_forever
 from .disk_health import run_folder_usage_scan_forever
+from .jobs.recode import run_recode_queue_forever
 from .jobs.scheduler import run_forever, run_seal_forever
 from .library import cache as movie_library_cache
 from .library import run_library_scan_forever
@@ -96,6 +97,7 @@ async def lifespan(app: FastAPI):
     plex_quality_task = asyncio.create_task(
         run_plex_quality_check_forever(settings.db_path, plex_quality_cache, stop_event)
     )
+    recode_queue_task = asyncio.create_task(run_recode_queue_forever(settings.db_path, stop_event))
     yield
     stop_event.set()
     await scheduler_task
@@ -105,6 +107,7 @@ async def lifespan(app: FastAPI):
     await folder_usage_task
     await version_check_task
     await plex_quality_task
+    await recode_queue_task
 
 
 app = FastAPI(title="relocarr", lifespan=lifespan)

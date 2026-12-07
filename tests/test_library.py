@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import patch
 
 import pytest
 
@@ -6,6 +7,7 @@ from relocarr.config import settings as app_settings
 from relocarr.db import init_db, session
 from relocarr.library import (
     MovieLibraryCache,
+    _annotate_av1,
     find_duplicate_groups,
     find_duplicate_groups_from_plex,
     parse_title_year,
@@ -170,6 +172,98 @@ async def test_run_library_scan_forever_records_unreachable_roots(tmp_path, monk
     await asyncio.wait_for(task, timeout=2)
 
     assert cache.unreachable_roots == [str(tmp_path / "offline-shield")]
+
+
+@pytest.mark.asyncio
+async def test_run_library_scan_forever_annotates_av1_when_enabled(tmp_path, monkeypatch):
+    db_path = tmp_path / "relocarr.db"
+    init_db(db_path)
+    target = tmp_path / "movies"
+    target.mkdir()
+    (target / "Movie.mkv").write_bytes(b"x")
+    _insert_app(db_path, "radarr", str(target))
+    with session(db_path) as conn:
+        conn.execute("UPDATE settings SET value = 'true' WHERE key = 'transcode_av1'")
+
+    monkeypatch.setattr("relocarr.library.SCAN_INTERVAL_SECONDS", 10.0)
+
+    cache = MovieLibraryCache()
+    stop_event = asyncio.Event()
+    with patch("relocarr.library.is_av1", return_value=True) as mock_is_av1:
+        task = asyncio.create_task(run_library_scan_forever(db_path, cache, stop_event))
+        await asyncio.sleep(0.2)
+        stop_event.set()
+        await asyncio.wait_for(task, timeout=2)
+
+    mock_is_av1.assert_called_once()
+    assert cache.files[0]["is_av1"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_library_scan_forever_skips_av1_probe_when_disabled(tmp_path, monkeypatch):
+    db_path = tmp_path / "relocarr.db"
+    init_db(db_path)
+    target = tmp_path / "movies"
+    target.mkdir()
+    (target / "Movie.mkv").write_bytes(b"x")
+    _insert_app(db_path, "radarr", str(target))
+    # transcode_av1 defaults to 'false' -- left as-is.
+
+    monkeypatch.setattr("relocarr.library.SCAN_INTERVAL_SECONDS", 10.0)
+
+    cache = MovieLibraryCache()
+    stop_event = asyncio.Event()
+    with patch("relocarr.library.is_av1") as mock_is_av1:
+        task = asyncio.create_task(run_library_scan_forever(db_path, cache, stop_event))
+        await asyncio.sleep(0.2)
+        stop_event.set()
+        await asyncio.wait_for(task, timeout=2)
+
+    mock_is_av1.assert_not_called()
+    assert "is_av1" not in cache.files[0]
+
+
+def test_annotate_av1_probes_new_files_and_caches_result():
+    files = [{"path": "/t/a.mkv", "mtime": 100.0, "size_bytes": 1000}]
+    av1_cache: dict = {}
+    with patch("relocarr.library.is_av1", return_value=True) as mock_is_av1:
+        _annotate_av1(files, av1_cache)
+    mock_is_av1.assert_called_once()
+    assert files[0]["is_av1"] is True
+    assert av1_cache["/t/a.mkv"] == (100.0, 1000, True)
+
+
+def test_annotate_av1_reuses_cache_when_unchanged():
+    files = [{"path": "/t/a.mkv", "mtime": 100.0, "size_bytes": 1000}]
+    av1_cache = {"/t/a.mkv": (100.0, 1000, False)}
+    with patch("relocarr.library.is_av1") as mock_is_av1:
+        _annotate_av1(files, av1_cache)
+    mock_is_av1.assert_not_called()
+    assert files[0]["is_av1"] is False
+
+
+def test_annotate_av1_reprobes_when_file_changed():
+    files = [{"path": "/t/a.mkv", "mtime": 200.0, "size_bytes": 2000}]
+    av1_cache = {"/t/a.mkv": (100.0, 1000, False)}  # stale mtime/size
+    with patch("relocarr.library.is_av1", return_value=True) as mock_is_av1:
+        _annotate_av1(files, av1_cache)
+    mock_is_av1.assert_called_once()
+    assert files[0]["is_av1"] is True
+    assert av1_cache["/t/a.mkv"] == (200.0, 2000, True)
+
+
+def test_annotate_av1_caps_probes_per_scan(monkeypatch):
+    monkeypatch.setattr("relocarr.library.MAX_AV1_PROBES_PER_SCAN", 1)
+    files = [
+        {"path": "/t/a.mkv", "mtime": 1.0, "size_bytes": 10},
+        {"path": "/t/b.mkv", "mtime": 1.0, "size_bytes": 10},
+    ]
+    av1_cache: dict = {}
+    with patch("relocarr.library.is_av1", return_value=True) as mock_is_av1:
+        _annotate_av1(files, av1_cache)
+    mock_is_av1.assert_called_once()  # only the first new file this cycle
+    assert files[0]["is_av1"] is True
+    assert "is_av1" not in files[1]  # left for a later cycle to catch up
 
 
 def _file(name, size_gb, app_id=1):

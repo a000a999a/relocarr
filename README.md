@@ -15,7 +15,7 @@ See [PLAN.md](PLAN.md) for the full design and the rationale behind it.
 relocarr only moves, renames, and cleans up files that your own Radarr/Sonarr setup has already imported -- it contains no media, trackers, or sources of its own, and is meant for content you already have the rights to.
 
 
-**Status: v1.5.0 — stable, running real production traffic since v0.1.0.** Every core piece
+**Status: v1.6.0 — stable, running real production traffic since v0.1.0.** Every core piece
 (webhook receiver, job state machine, removal gate, download-client watcher, scheduler, Preflight
 page, Docker image) plus the Redownload, Queue, and Library-page tooling built since the initial
 release (PLAN.md §19) is implemented, tested, and has handled real imports end to end — see
@@ -96,14 +96,18 @@ pipeline can miss:
   else would ever notice. Scans Radarr's own movie list directly for a file with no matching job
   and creates one — from there it's picked up by the normal pipeline like any other import.
 
-### AV1 transcode (optional, NVIDIA GPU only)
+### GPU recode (optional, NVIDIA GPU only)
 
-Off by default (Settings → General). When enabled, an AV1-coded file is re-encoded to HEVC via
-NVIDIA NVENC before it's copied to the target — useful if your playback device can decode HEVC
-but not AV1. Sized against a bitrate budget so the result never exceeds the original file's size
-(a hard, non-configurable check); any failure — no usable GPU encoder found, the encode itself
-failing, or a verification mismatch — leaves the original file untouched and the import proceeds
-normally, never blocked.
+Off by default (Settings → General's "Enable GPU recode"). Nothing is transcoded automatically --
+enabling it adds an "AV1-coded (GPU recode candidates)" filter to the Library page, right next to
+the size-based filters, and a "Recode checked files below (GPU)" action on its file table,
+alongside Redownload. Check the files you want, submit, and each one is queued and re-encoded to
+HEVC via NVIDIA NVENC in place -- useful either because your playback device can decode HEVC but
+not AV1, or as a GPU-based alternative to Redownload for shrinking a file without re-downloading
+it. Sized against a bitrate budget so the result never exceeds the original file's size (a hard,
+non-configurable check); any failure -- no usable GPU encoder found, the encode itself failing, or
+a verification mismatch -- leaves the original file untouched and is reported as failed on the
+Library page's "Recent recodes" table, never silently dropped.
 
 **Known constraints:** NVIDIA GPU with NVENC HEVC support only (no AMD/Intel/CPU-only encode);
 AV1→HEVC is the only supported codec pair; encoder settings aren't user-configurable, only the

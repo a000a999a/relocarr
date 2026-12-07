@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import sqlite3
+from pathlib import Path
+
+from ..db import session
+from ..transfer import transcode
+
+logger = logging.getLogger(__name__)
+
+POLL_INTERVAL_SECONDS = 5.0
+
+
+def _finish(
+    conn: sqlite3.Connection,
+    job_id: int,
+    status: str,
+    *,
+    error: str | None = None,
+    new_size_bytes: int | None = None,
+) -> None:
+    conn.execute(
+        """UPDATE recode_jobs SET status = ?, error = ?, new_size_bytes = ?,
+           finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?""",
+        (status, error, new_size_bytes, job_id),
+    )
+    conn.commit()
+
+
+def process_recode_job(
+    conn: sqlite3.Connection,
+    job: sqlite3.Row,
+    *,
+    safety_margin: float,
+    ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
+) -> None:
+    """Runs one user-selected library file (Library page "Recode checked
+    files below (GPU)") through the GPU transcode pipeline in
+    transfer/transcode.py, replacing it in place on success.
+
+    Unlike the old automatic on-import version this replaces, a failure
+    here is recorded as FAILED, not silently passed through -- the file
+    was deliberately picked by a human expecting a real outcome, not an
+    import the pipeline must never block. The underlying safety gate is
+    identical either way: the original is only ever replaced after
+    verify_transcode passes (duration match, output codec is hevc, output
+    not larger than the source) -- "zero data loss" still outranks
+    "smaller file" every time, it's just reported instead of hidden.
+    """
+    conn.execute("UPDATE recode_jobs SET status = 'RUNNING' WHERE id = ?", (job["id"],))
+    conn.commit()
+
+    source = Path(job["path"])
+    if not source.is_file():
+        _finish(conn, job["id"], "FAILED", error="file no longer exists")
+        return
+
+    probe = transcode.hevc_nvenc_available(ffmpeg_bin=ffmpeg_bin)
+    if not probe.ok:
+        _finish(conn, job["id"], "FAILED", error=f"no usable NVENC encoder: {probe.error}")
+        return
+
+    duration = transcode.probe_duration_seconds(source, ffprobe_bin=ffprobe_bin)
+    if duration is None:
+        _finish(conn, job["id"], "FAILED", error="could not read duration")
+        return
+
+    nonvideo_bytes = transcode.measure_nonvideo_bytes(source, ffmpeg_bin=ffmpeg_bin)
+    if nonvideo_bytes is None:
+        _finish(conn, job["id"], "FAILED", error="could not measure non-video stream size")
+        return
+
+    budget = transcode.compute_bitrate_budget(
+        total_size_bytes=source.stat().st_size,
+        nonvideo_bytes=nonvideo_bytes,
+        duration_seconds=duration,
+        safety_margin=safety_margin,
+    )
+
+    temp_dest = source.with_name(f".{source.name}.recoding.mkv")
+    result = transcode.transcode_to_hevc(source, temp_dest, budget, ffmpeg_bin=ffmpeg_bin)
+    if not result.ok:
+        temp_dest.unlink(missing_ok=True)
+        _finish(conn, job["id"], "FAILED", error=result.error)
+        return
+
+    check = transcode.verify_transcode(source, temp_dest, ffprobe_bin=ffprobe_bin)
+    if not check.ok:
+        temp_dest.unlink(missing_ok=True)
+        _finish(conn, job["id"], "FAILED", error=check.error)
+        return
+
+    new_size = temp_dest.stat().st_size
+    temp_dest.replace(source)
+    _finish(conn, job["id"], "DONE", new_size_bytes=new_size)
+    logger.info(
+        "GPU recode OK for %s: %d -> %d bytes (saved %d)",
+        source, job["original_size_bytes"], new_size, job["original_size_bytes"] - new_size,
+    )
+
+
+async def run_recode_queue_forever(db_path: Path, stop_event: asyncio.Event) -> None:
+    """One queued file at a time, never concurrently -- confirmed live,
+    2026-12-06: NVENC is a fixed-function pipeline whose total throughput
+    is shared across concurrent streams, not added to, so two encodes
+    running at once summed to the same ~11x realtime one alone achieved.
+    Queuing instead of parallelizing costs nothing in practice.
+
+    Only pulls from the queue while Settings -> General's `transcode_av1`
+    is enabled -- the checkbox gates whether this feature does anything at
+    all; a QUEUED row submitted while it was on just waits, untouched,
+    until it's turned back on, rather than being silently dropped or
+    force-run against a GPU the user may have disabled this for.
+    """
+    while not stop_event.is_set():
+        try:
+            with session(db_path) as conn:
+                settings_rows = dict(conn.execute("SELECT key, value FROM settings").fetchall())
+                if settings_rows.get("transcode_av1") == "true":
+                    job = conn.execute(
+                        "SELECT * FROM recode_jobs WHERE status = 'QUEUED' ORDER BY created_at LIMIT 1"
+                    ).fetchone()
+                    if job is not None:
+                        safety_margin = transcode.parse_safety_margin(
+                            settings_rows.get("transcode_safety_margin")
+                        )
+                        process_recode_job(conn, job, safety_margin=safety_margin)
+        except Exception:  # noqa: BLE001 -- one failure must not kill the loop
+            logger.exception("GPU recode queue processing failed")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=POLL_INTERVAL_SECONDS)
+        except TimeoutError:
+            pass

@@ -90,6 +90,25 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state);
 CREATE INDEX IF NOT EXISTS idx_jobs_download_id ON jobs(download_id COLLATE NOCASE);
+
+-- One row per user-selected GPU recode (Library page "Recode checked files
+-- below", see jobs/recode.py). Deliberately separate from `jobs` -- this
+-- acts on a file already settled in its final target_root, picked by hand,
+-- not an in-flight staging-to-target import, so the IMPORTED..DONE state
+-- machine doesn't apply here at all.
+CREATE TABLE IF NOT EXISTS recode_jobs (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    app_id              INTEGER NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+    path                TEXT NOT NULL,
+    original_size_bytes INTEGER NOT NULL,
+    new_size_bytes      INTEGER,
+    status              TEXT NOT NULL DEFAULT 'QUEUED' CHECK (status IN ('QUEUED', 'RUNNING', 'DONE', 'FAILED')),
+    error               TEXT,
+    created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    finished_at         TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_recode_jobs_status ON recode_jobs(status);
 """
 
 DEFAULT_SETTINGS = {
@@ -107,12 +126,12 @@ DEFAULT_SETTINGS = {
                             # writes, not the *arr app driving them.
     "plex_base_url": "",  # empty = not configured yet; see plex.py
     "plex_token": "",
-    "transcode_av1": "false",  # opt-in, NVENC-only -- see transfer/transcode.py
-                                # and jobs/machine.py's advance_transcode. Off
-                                # by default: most users have no GPU passthrough
-                                # wired into Docker at all, and this is a niche
-                                # fix for a specific playback-device decode gap,
-                                # not something safe to assume everyone wants.
+    "transcode_av1": "false",  # opt-in, NVENC-only -- gates the Library page's
+                                # AV1-opportunity filter and its manual
+                                # "Recode checked files below (GPU)" action
+                                # (jobs/recode.py); never transcodes anything
+                                # by itself. Off by default: most users have
+                                # no GPU passthrough wired into Docker at all.
     "transcode_safety_margin": "0.85",  # headroom against VBR drift when
                                          # computing the video bitrate budget --
                                          # see transfer/transcode.py's

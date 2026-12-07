@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from ..arr.base import ArrApp
 from ..clients.base import DownloadClient
 from .gate import removal_gate_open
-from .machine import advance_clean, advance_copy, advance_reconcile, advance_transcode
+from .machine import advance_clean, advance_copy, advance_reconcile
 
 logger = logging.getLogger(__name__)
 
@@ -23,8 +23,6 @@ def run_once(
     settle_window_seconds: float = 30.0,
     dry_run: bool = False,
     bwlimit_mbps: int | None = None,
-    transcode_av1: bool = False,
-    transcode_safety_margin: float = 0.85,
 ) -> None:
     """One orchestration pass over this app's jobs: advances every eligible
     job exactly one step. Does not loop internally -- a scheduled background
@@ -33,33 +31,11 @@ def run_once(
 
     `bwlimit_mbps`: this app's own rsync throttle override (Settings ->
     App Config), passed straight through to advance_copy/rsync_copy.
-
-    `transcode_av1`/`transcode_safety_margin`: Settings -> General, default
-    off -- see jobs/machine.py's advance_transcode docstring. Run as a
-    separate loop over IMPORTED jobs *before* the IMPORTED/COPYING loop
-    below, rather than folded into advance_copy, so a disabled or no-op
-    (non-AV1) case stays a single cheap ffprobe call per job with zero
-    other behavior change.
     """
     # next_attempt_at gates a job that just took a transient failure --
     # Section 12's exponential backoff, computed and set by
     # jobs/machine.py's _schedule_retry. NULL means "attempt immediately"
-    # (a fresh IMPORTED job, or one that never failed). advance_transcode
-    # never changes state (see its own docstring), so an IMPORTED job is
-    # still picked up by the loop below on this same pass.
-    for job in conn.execute(
-        """SELECT * FROM jobs WHERE app_id = ? AND state = 'IMPORTED'
-           AND (next_attempt_at IS NULL OR next_attempt_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))""",
-        (app_id,),
-    ).fetchall():
-        advance_transcode(
-            conn,
-            job,
-            enabled=transcode_av1,
-            safety_margin=transcode_safety_margin,
-            dry_run=dry_run,
-        )
-
+    # (a fresh IMPORTED job, or one that never failed).
     for job in conn.execute(
         """SELECT * FROM jobs WHERE app_id = ? AND state IN ('IMPORTED', 'COPYING')
            AND (next_attempt_at IS NULL OR next_attempt_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))""",

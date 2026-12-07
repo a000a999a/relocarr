@@ -958,36 +958,57 @@ how much of a shared disk any one app's folder specifically accounts for. Two ad
 
 Version bumped 1.2.0 -> 1.3.0. 13 new tests, 346 passing.
 
-**AV1 transcode before copy (2026-12-07).** An optional pre-step, run on the same `IMPORTED`-row
-pass as `advance_copy` rather than as its own persisted `jobs.state` value (a dedicated
-`TRANSCODING` state would need a migration of the `jobs.state` CHECK constraint against a
-database that may already hold real rows — deferred rather than risked; the practical
-consequence is a log line, not a DB-visible state, for "this job is transcoding right now").
-Motivated by a real playback-device decode gap, not added speculatively: an AV1-coded file lands
-fine in the library but a hardware-constrained playback device (no AV1 decode, HEVC decode only)
-can't play it smoothly. `jobs/machine.py`'s `advance_transcode` checks the primary video stream
-via ffprobe; a non-AV1 file (the overwhelming majority) is one cheap probe call and otherwise a
-no-op. An AV1 file is re-encoded to HEVC via NVIDIA NVENC (`transfer/transcode.py`), sized against
-a bitrate budget computed from the source's *actual* non-video (audio+subtitle+cover-art) byte
-footprint — confirmed necessary live the same day, against a batch of 17 real AV1 movies: a flat
-per-audio-stream reserve badly underestimated 3 subtitle-heavy releases (one carried 41 subtitle
-tracks, 53% of its total size between audio and subtitles combined), overshooting the "output
-must not exceed source size" requirement by up to 33% before this fix. That size requirement is
-a hard, non-configurable gate (`verify_transcode`): duration must match, the output codec must
-actually be `hevc`, and the output must not be larger than the source — a replacement is only
-renamed over the original once all three pass. Any failure at any step — encoder unavailable,
-encode failure, verification failure — leaves the original file untouched and the job proceeds
-to `advance_copy` exactly as if the feature were off; "zero data loss" outranks "smaller file"
-every time.
+**GPU recode, Library page, user-selected (2026-12-07, redesigned same day).** First built as an
+automatic pre-step on every `IMPORTED` job (see git history for that version) — reverted before
+ever shipping to users once a real concern surfaced: auto-transcoding every AV1 import by default
+takes the decision away from the person who actually has to live with the quality/size tradeoff,
+and conflates two different jobs (routine import vs. a deliberate "shrink this file" choice).
+Redesigned as a manual tool instead, modeled directly on the existing Redownload feature rather
+than invented from scratch: the Library page's size-breakdown line gains a parallel "AV1-coded
+(GPU recode candidates)" filter (`?av1_only=true`, library.py's `_annotate_av1` — see below), and
+its filtered file table (any filter, not just the AV1 one) gains a second bulk-action button,
+"Recode checked files below (GPU)", alongside Redownload — both read the same checkboxes via one
+shared `<form>` and two `formaction`-targeted submit buttons. Settings → General's `transcode_av1`
+checkbox no longer transcodes anything by itself; it only gates whether this filter/button exist
+at all and whether the background queue (below) does anything. Motivated by a real
+playback-device decode gap, not added speculatively: an AV1-coded file lands fine in the library
+but a hardware-constrained playback device (no AV1 decode, HEVC decode only) can't play it
+smoothly — this also doubles as a GPU-based alternative to Redownload for shrinking an
+already-fine file, instead of re-downloading a smaller release.
+
+Checking a file and submitting queues a `recode_jobs` row (`POST /log/recode-bulk`) — fast, so
+safe to run inline in the request, unlike the GPU encode itself (minutes per file). A new
+background loop, `jobs/recode.py`'s `run_recode_queue_forever`, pulls one `QUEUED` row at a time
+(never concurrently — confirmed live, 2026-12-06: NVENC's total throughput is shared across
+concurrent streams, not added to, so two encodes running at once summed to the same ~11x realtime
+one alone achieved) and runs it through `transfer/transcode.py`'s pipeline: NVENC availability
+probe, a bitrate budget computed from the source's *actual* non-video (audio+subtitle+cover-art)
+byte footprint — confirmed necessary live, 2026-12-06, against a batch of 17 real AV1 movies: a
+flat per-audio-stream reserve badly underestimated 3 subtitle-heavy releases (one carried 41
+subtitle tracks, 53% of its total size between audio and subtitles combined), overshooting the
+"output must not exceed source size" requirement by up to 33% before this fix — then the encode,
+then a hard, non-configurable verification gate: duration must match, the output codec must
+actually be `hevc`, and the output must not be larger than the source. Only after all three pass
+is the original replaced in place. Unlike the original automatic version, a failure here is
+recorded as FAILED on the `recode_jobs` row, not silently passed through — a file the user
+deliberately picked deserves a real reported outcome, not a silent no-op; the original file is
+still always left untouched on any failure, exactly as before ("zero data loss" still outranks
+"smaller file" every time, it's just visible instead of hidden). Results and in-progress state
+show on the Library page's new "Recent recodes" table, the same pattern as "Recent transfers".
+
+`library.py`'s `_annotate_av1` populates the `is_av1` flag the filter and opportunity count read:
+only runs (an ffprobe subprocess per new/changed file) while `transcode_av1` is enabled, and caps
+new probes per scan cycle (`MAX_AV1_PROBES_PER_SCAN`) so a cold cache against a large library
+can't blow the existing scan timeout — an unprobed file just catches up over a later cycle.
+Results are cached by (path, mtime, size) across cycles, so an unchanged file is never re-probed.
 
 Known constraints (by design, not oversights — candidates for a future roadmap item if demand
 shows up):
 
 * **NVIDIA NVENC only.** No AMD (VAAPI/AMF) or Intel (QSV) backend, and no CPU-only (`libx265`)
   fallback. `hevc_nvenc_available()` is a runtime capability probe (actually opens the encoder
-  against a throwaway clip, not just a `grep` of `ffmpeg -encoders`), so an enabled flag on a
-  machine with no usable NVIDIA GPU encoder is safe but inert — every AV1 file just passes
-  through untranscoded, loudly logged, rather than failing closed or crashing the worker loop.
+  against a throwaway clip, not just a `grep` of `ffmpeg -encoders`), checked when a queued job
+  actually runs, not at enqueue time.
 * **Encoder settings are fixed**, not exposed via Settings: preset `p7`, tune `hq`, rate control
   `vbr`, 1.3x/2.0x maxrate/bufsize multipliers. Only the safety margin (default 0.85) and the
   feature flag itself are configurable (Settings → General) — more knobs for an opt-in feature
@@ -1009,8 +1030,12 @@ shows up):
   recipe. Deliberately not baked into the default image: it would be dead weight (and an
   unredistributable-license surprise, `--enable-nonfree`) for every user who doesn't need it.
 
-New module `transfer/transcode.py`; `tests/test_transcode.py` (unit tests against mocked
-subprocess calls, same pattern as `tests/test_copier.py` — no real GPU in CI) plus wiring tests
-in `tests/test_machine.py` and `tests/test_scheduler.py`.
+Modules: `transfer/transcode.py` (the encode/verify pipeline, unchanged from the original
+version), new `jobs/recode.py` (the queue + its background loop), new `recode_jobs` table
+(`db.py`). Tests: `tests/test_transcode.py`, new `tests/test_recode.py`, plus wiring tests in
+`tests/test_library.py` (`_annotate_av1`), `tests/test_log_page.py` (the filter, both bulk
+buttons, and the Recent recodes table).
 
 Version bumped 1.4.0 -> 1.5.0 (new setting = feature, not just a fix). 15 new tests, 381 passing.
+Redesigned same day (automatic → manual, user-selected) before ever being used in production;
+version bumped again 1.5.0 -> 1.6.0. 24 new/changed tests, 396 passing.

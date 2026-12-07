@@ -1,5 +1,4 @@
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -8,10 +7,8 @@ from relocarr.jobs.machine import (
     advance_clean,
     advance_copy,
     advance_reconcile,
-    advance_transcode,
     compute_backoff_minutes,
 )
-from relocarr.transfer.transcode import BitrateBudget, ProbeResult, TranscodeResult
 
 from .fakes import FakeArrApp
 
@@ -323,144 +320,3 @@ def test_advance_clean_dry_run_does_not_remove_a_larger_duplicate(db_path, tmp_p
 
     assert old.exists()  # dry run -- nothing actually removed
 
-
-def test_advance_transcode_noop_when_disabled(db_path, tmp_path):
-    app_id = _insert_app(db_path)
-    source = tmp_path / "staging" / "movie.mkv"
-    source.parent.mkdir(parents=True)
-    source.write_bytes(b"fake av1 data")
-    job_id = _insert_job(db_path, app_id, source_path=source, target_path=tmp_path / "target" / "movie.mkv")
-
-    with patch("relocarr.transfer.transcode.is_av1") as mock_is_av1:
-        with session(db_path) as conn:
-            job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            advance_transcode(conn, job, enabled=False, safety_margin=0.85)
-
-    mock_is_av1.assert_not_called()
-    assert source.read_bytes() == b"fake av1 data"  # untouched
-
-
-def test_advance_transcode_noop_when_dry_run(db_path, tmp_path):
-    app_id = _insert_app(db_path)
-    source = tmp_path / "staging" / "movie.mkv"
-    source.parent.mkdir(parents=True)
-    source.write_bytes(b"fake av1 data")
-    job_id = _insert_job(db_path, app_id, source_path=source, target_path=tmp_path / "target" / "movie.mkv")
-
-    with patch("relocarr.transfer.transcode.is_av1") as mock_is_av1:
-        with session(db_path) as conn:
-            job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            advance_transcode(conn, job, enabled=True, safety_margin=0.85, dry_run=True)
-
-    mock_is_av1.assert_not_called()
-
-
-def test_advance_transcode_noop_when_source_is_not_av1(db_path, tmp_path):
-    app_id = _insert_app(db_path)
-    source = tmp_path / "staging" / "movie.mkv"
-    source.parent.mkdir(parents=True)
-    source.write_bytes(b"fake hevc data")
-    job_id = _insert_job(db_path, app_id, source_path=source, target_path=tmp_path / "target" / "movie.mkv")
-
-    with patch("relocarr.transfer.transcode.is_av1", return_value=False), patch(
-        "relocarr.transfer.transcode.hevc_nvenc_available"
-    ) as mock_probe:
-        with session(db_path) as conn:
-            job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            advance_transcode(conn, job, enabled=True, safety_margin=0.85)
-
-    mock_probe.assert_not_called()  # cheap ffprobe-only check, never reaches the encoder probe
-    assert source.read_bytes() == b"fake hevc data"
-
-
-def test_advance_transcode_passes_through_when_no_usable_nvenc(db_path, tmp_path):
-    # The feature flag alone is never trusted -- a machine with no GPU, the
-    # wrong driver, or no --gpus passthrough must fail safely, not block
-    # the import or crash the worker loop.
-    app_id = _insert_app(db_path)
-    source = tmp_path / "staging" / "movie.mkv"
-    source.parent.mkdir(parents=True)
-    source.write_bytes(b"fake av1 data")
-    job_id = _insert_job(db_path, app_id, source_path=source, target_path=tmp_path / "target" / "movie.mkv")
-
-    with patch("relocarr.transfer.transcode.is_av1", return_value=True), patch(
-        "relocarr.transfer.transcode.hevc_nvenc_available",
-        return_value=ProbeResult(ok=False, error="no GPU found"),
-    ):
-        with session(db_path) as conn:
-            job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            advance_transcode(conn, job, enabled=True, safety_margin=0.85)
-
-    job = _get_job(db_path, job_id)
-    assert source.read_bytes() == b"fake av1 data"  # untouched
-    assert job["state"] == "IMPORTED"  # never blocked -- proceeds to advance_copy normally
-
-
-def test_advance_transcode_passes_through_on_verification_failure(db_path, tmp_path):
-    app_id = _insert_app(db_path)
-    source = tmp_path / "staging" / "movie.mkv"
-    source.parent.mkdir(parents=True)
-    source.write_bytes(b"fake av1 data")
-    job_id = _insert_job(
-        db_path, app_id, source_path=source, target_path=tmp_path / "target" / "movie.mkv",
-        size_bytes=len(b"fake av1 data"),
-    )
-    budget = BitrateBudget(video_bps=1000, maxrate_bps=1300, bufsize_bps=2000)
-
-    with patch("relocarr.transfer.transcode.is_av1", return_value=True), patch(
-        "relocarr.transfer.transcode.hevc_nvenc_available", return_value=ProbeResult(ok=True)
-    ), patch("relocarr.transfer.transcode.probe_duration_seconds", return_value=10.0), patch(
-        "relocarr.transfer.transcode.measure_nonvideo_bytes", return_value=10
-    ), patch(
-        "relocarr.transfer.transcode.compute_bitrate_budget", return_value=budget
-    ), patch(
-        "relocarr.transfer.transcode.transcode_to_hevc", return_value=TranscodeResult(ok=True)
-    ), patch(
-        "relocarr.transfer.transcode.verify_transcode",
-        return_value=TranscodeResult(ok=False, error="output size exceeds source size"),
-    ):
-        with session(db_path) as conn:
-            job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            advance_transcode(conn, job, enabled=True, safety_margin=0.85)
-
-    job = _get_job(db_path, job_id)
-    assert source.read_bytes() == b"fake av1 data"  # original untouched -- "zero data loss" wins
-    assert job["size_bytes"] == len(b"fake av1 data")  # not updated -- nothing actually changed
-
-
-def test_advance_transcode_replaces_source_and_updates_size_on_success(db_path, tmp_path):
-    app_id = _insert_app(db_path)
-    staging = tmp_path / "staging"
-    staging.mkdir(parents=True)
-    source = staging / "movie.mkv"
-    source.write_bytes(b"fake av1 data, quite a bit longer than the hevc version")
-    job_id = _insert_job(
-        db_path, app_id, source_path=source, target_path=tmp_path / "target" / "movie.mkv",
-        size_bytes=source.stat().st_size,
-    )
-    budget = BitrateBudget(video_bps=1000, maxrate_bps=1300, bufsize_bps=2000)
-
-    def fake_transcode(src, dest, budget, **kwargs):
-        Path(dest).write_bytes(b"smaller hevc data")
-        return TranscodeResult(ok=True)
-
-    with patch("relocarr.transfer.transcode.is_av1", return_value=True), patch(
-        "relocarr.transfer.transcode.hevc_nvenc_available", return_value=ProbeResult(ok=True)
-    ), patch("relocarr.transfer.transcode.probe_duration_seconds", return_value=10.0), patch(
-        "relocarr.transfer.transcode.measure_nonvideo_bytes", return_value=10
-    ), patch(
-        "relocarr.transfer.transcode.compute_bitrate_budget", return_value=budget
-    ), patch(
-        "relocarr.transfer.transcode.transcode_to_hevc", side_effect=fake_transcode
-    ), patch(
-        "relocarr.transfer.transcode.verify_transcode", return_value=TranscodeResult(ok=True)
-    ):
-        with session(db_path) as conn:
-            job = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            advance_transcode(conn, job, enabled=True, safety_margin=0.85)
-
-    job = _get_job(db_path, job_id)
-    assert source.read_bytes() == b"smaller hevc data"  # replaced in place
-    assert job["size_bytes"] == len(b"smaller hevc data")  # kept in sync for advance_clean
-    # no stray temp file left behind next to the (now-replaced) source
-    assert list(staging.iterdir()) == [source]

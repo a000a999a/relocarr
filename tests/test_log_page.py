@@ -1,5 +1,6 @@
 import json
 import time
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -913,6 +914,153 @@ def test_redownload_bulk_with_nothing_checked_does_nothing(client):
     resp = client.post("/log/redownload-bulk", data={})
     assert resp.status_code == 200
     assert "No files were checked" in resp.text
+
+
+def _enable_transcode_av1() -> None:
+    with session(app_settings.db_path) as conn:
+        conn.execute("UPDATE settings SET value = 'true' WHERE key = 'transcode_av1'")
+
+
+def test_log_av1_chip_hidden_when_feature_disabled(client):
+    movie_library_cache.files = [
+        {"name": "a.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": True}
+    ]
+    movie_library_cache.scanned_at = time.time()
+
+    resp = client.get("/log")
+    assert resp.status_code == 200
+    assert "GPU recode candidates" not in resp.text
+
+
+def test_log_av1_chip_shown_with_count_when_feature_enabled(client):
+    _enable_transcode_av1()
+    movie_library_cache.files = [
+        {"name": "a.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": True},
+        {"name": "b.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": False},
+    ]
+    movie_library_cache.scanned_at = time.time()
+
+    resp = client.get("/log")
+    assert resp.status_code == 200
+    assert "1 file AV1-coded (GPU recode candidates)" in resp.text
+
+
+def test_log_av1_only_filters_to_just_av1_coded_files(client):
+    _enable_transcode_av1()
+    movie_library_cache.files = [
+        {"name": "av1.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": True},
+        {"name": "hevc.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": False},
+    ]
+    movie_library_cache.scanned_at = time.time()
+
+    resp = client.get("/log?av1_only=true")
+    assert resp.status_code == 200
+    assert "Movie files coded AV1" in resp.text
+    assert "av1.mkv" in resp.text
+    assert "hevc.mkv" not in resp.text
+
+
+def test_log_av1_only_with_no_matches_shows_empty_state(client):
+    _enable_transcode_av1()
+    movie_library_cache.files = [{"name": "hevc.mkv", "app_name": "Radarr", "size_bytes": 1000, "is_av1": False}]
+    movie_library_cache.scanned_at = time.time()
+
+    resp = client.get("/log?av1_only=true")
+    assert resp.status_code == 200
+    assert "No AV1-coded movie files found." in resp.text
+
+
+def test_recode_bulk_rejected_when_feature_disabled(client, tmp_path):
+    source = tmp_path / "a.mkv"
+    source.write_bytes(b"x")
+    app_id = _insert_app("radarr", str(tmp_path))
+
+    resp = client.post("/log/recode-bulk", data={"paths": [f"{app_id}|{source}"]})
+    assert resp.status_code == 200
+    assert "GPU recode is disabled" in resp.text
+    with session(app_settings.db_path) as conn:
+        assert conn.execute("SELECT * FROM recode_jobs").fetchall() == []
+
+
+def test_recode_bulk_with_nothing_checked_does_nothing(client):
+    _enable_transcode_av1()
+    resp = client.post("/log/recode-bulk", data={})
+    assert resp.status_code == 200
+    assert "No files were checked -- nothing to recode." in resp.text
+
+
+@respx.mock
+def test_recode_bulk_queues_an_av1_file(client, tmp_path):
+    _enable_transcode_av1()
+    source = tmp_path / "a.mkv"
+    source.write_bytes(b"x" * 100)
+    app_id = _insert_app("radarr", str(tmp_path))
+
+    with patch("relocarr.transfer.transcode.is_av1", return_value=True):
+        resp = client.post("/log/recode-bulk", data={"paths": [f"{app_id}|{source}"]})
+
+    assert resp.status_code == 200
+    assert "Queued 1 file for GPU recode" in resp.text
+    with session(app_settings.db_path) as conn:
+        rows = conn.execute("SELECT * FROM recode_jobs").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["path"] == str(source)
+    assert rows[0]["status"] == "QUEUED"
+    assert rows[0]["original_size_bytes"] == 100
+
+
+def test_recode_bulk_skips_a_non_av1_file(client, tmp_path):
+    _enable_transcode_av1()
+    source = tmp_path / "a.mkv"
+    source.write_bytes(b"x")
+    app_id = _insert_app("radarr", str(tmp_path))
+
+    with patch("relocarr.transfer.transcode.is_av1", return_value=False):
+        resp = client.post("/log/recode-bulk", data={"paths": [f"{app_id}|{source}"]})
+
+    assert resp.status_code == 200
+    assert "Skipped 1 non-AV1 file" in resp.text
+    with session(app_settings.db_path) as conn:
+        assert conn.execute("SELECT * FROM recode_jobs").fetchall() == []
+
+
+def test_recode_bulk_skips_a_missing_file(client, tmp_path):
+    _enable_transcode_av1()
+    app_id = _insert_app("radarr", str(tmp_path))
+
+    resp = client.post("/log/recode-bulk", data={"paths": [f"{app_id}|{tmp_path / 'gone.mkv'}"]})
+
+    assert resp.status_code == 200
+    assert "Skipped 1 missing file" in resp.text
+    with session(app_settings.db_path) as conn:
+        assert conn.execute("SELECT * FROM recode_jobs").fetchall() == []
+
+
+def test_log_recent_recodes_table_hidden_when_feature_disabled(client):
+    resp = client.get("/log")
+    assert resp.status_code == 200
+    assert "Recent recodes (GPU)" not in resp.text
+
+
+def test_log_recent_recodes_table_shows_queued_and_done_jobs(client, tmp_path):
+    _enable_transcode_av1()
+    app_id = _insert_app("radarr", str(tmp_path))
+    with session(app_settings.db_path) as conn:
+        conn.execute(
+            "INSERT INTO recode_jobs (app_id, path, original_size_bytes, status) VALUES (?, '/t/a.mkv', 1000, 'QUEUED')",
+            (app_id,),
+        )
+        conn.execute(
+            """INSERT INTO recode_jobs (app_id, path, original_size_bytes, new_size_bytes, status)
+               VALUES (?, '/t/b.mkv', 2000, 1000, 'DONE')""",
+            (app_id,),
+        )
+
+    resp = client.get("/log")
+    assert resp.status_code == 200
+    assert "a.mkv" in resp.text
+    assert "b.mkv" in resp.text
+    assert "50.0%" in resp.text  # b.mkv saved half its size
 
 
 def test_duplicates_page_shows_plex_quality_when_configured(client):

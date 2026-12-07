@@ -30,6 +30,7 @@ from ..library import find_duplicate_groups
 from ..library import find_duplicate_groups_from_plex
 from ..library import parse_title_year
 from ..plex import cache as plex_quality_cache
+from ..transfer import transcode
 from ..transfer.layout import compute_target_path
 from ..transfer.safety import PathSafetyError, assert_distinct_roots
 from ..transfer.transcode import SAFETY_MARGIN_DEFAULT
@@ -873,6 +874,7 @@ def transfer_log(
     request: Request,
     min_gb: float | None = None,
     max_gb: float | None = None,
+    av1_only: bool = False,
     redownload_error: str | None = None,
     redownload_result: str | None = None,
     log_app_id: str | None = None,
@@ -893,6 +895,15 @@ def transfer_log(
     (min_gb, max_gb] band; ?min_gb=&max_gb= filters the file list to one,
     and each file in that list can be sent back to Radarr for a fresh,
     smaller-release search (POST /log/redownload[-bulk]).
+
+    ?av1_only=true is a second, independent filter dimension alongside the
+    size bands -- every file library.py's background scan found AV1-coded
+    (only populated when Settings -> General's `transcode_av1` is on; see
+    library.py's _annotate_av1). Shares the exact same filtered-file table
+    and its Redownload/Recode bulk actions as the size-band view; nothing
+    is transcoded automatically anywhere -- a file only ever gets GPU
+    recoded because it was checked here and submitted to
+    POST /log/recode-bulk (jobs/recode.py processes the queue).
     """
     # log_app_id is deliberately `str | None`, not `int | None` -- confirmed
     # live, 2026-10-29: FastAPI/Pydantic refuses to coerce an empty string
@@ -908,6 +919,9 @@ def transfer_log(
 
     with session(settings.db_path) as conn:
         apps = conn.execute("SELECT * FROM apps").fetchall()
+        transcode_row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'transcode_av1'"
+        ).fetchone()
 
         entries_query = """SELECT jobs.*, apps.name AS app_name FROM jobs
                             JOIN apps ON apps.id = jobs.app_id
@@ -924,6 +938,14 @@ def transfer_log(
         entries_query += " ORDER BY jobs.updated_at DESC LIMIT 500"
         entries = conn.execute(entries_query, entries_params).fetchall()
 
+        recode_jobs = conn.execute(
+            """SELECT recode_jobs.*, apps.name AS app_name FROM recode_jobs
+               JOIN apps ON apps.id = recode_jobs.app_id
+               ORDER BY recode_jobs.created_at DESC LIMIT 50"""
+        ).fetchall()
+
+    transcode_av1_enabled = bool(transcode_row and transcode_row["value"] == "true")
+
     movie_files = movie_library_cache.files
     size_buckets = [
         {
@@ -938,9 +960,16 @@ def transfer_log(
         }
         for lower, upper in _size_bucket_bounds()
     ]
+    av1_count = sum(1 for f in movie_files if f.get("is_av1")) if transcode_av1_enabled else 0
 
     filtered_movie_files = None
-    if min_gb is not None:
+    if av1_only:
+        filtered_movie_files = sorted(
+            (f for f in movie_files if f.get("is_av1")),
+            key=lambda f: f["size_bytes"],
+            reverse=True,
+        )
+    elif min_gb is not None:
         min_bytes = min_gb * 1024**3
         max_bytes = max_gb * 1024**3 if max_gb is not None else None
         filtered_movie_files = sorted(
@@ -952,12 +981,13 @@ def transfer_log(
             key=lambda f: f["size_bytes"],
             reverse=True,
         )
-        if filtered_movie_files:
-            _enrich_with_radarr_matches(apps, filtered_movie_files)
-            _enrich_with_plex_poster_links(filtered_movie_files)
-            for f in filtered_movie_files:
-                mtime = f.get("mtime")
-                f["mtime_str"] = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d") if mtime else None
+
+    if filtered_movie_files:
+        _enrich_with_radarr_matches(apps, filtered_movie_files)
+        _enrich_with_plex_poster_links(filtered_movie_files)
+        for f in filtered_movie_files:
+            mtime = f.get("mtime")
+            f["mtime_str"] = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d") if mtime else None
 
     capacity_projection = []
     seen_target_roots: set[str] = set()
@@ -992,6 +1022,10 @@ def transfer_log(
             "size_buckets": size_buckets,
             "min_gb": min_gb,
             "max_gb": max_gb,
+            "av1_only": av1_only,
+            "av1_count": av1_count,
+            "transcode_av1_enabled": transcode_av1_enabled,
+            "recode_jobs": recode_jobs,
             "filtered_movie_files": filtered_movie_files,
             "redownload_error": redownload_error,
             "redownload_result": redownload_result,
@@ -1103,13 +1137,20 @@ def _apply_redownload(
 
 
 def _log_redirect_url(
-    min_gb: float | None, max_gb: float | None, *, error: str | None = None, result: str | None = None
+    min_gb: float | None,
+    max_gb: float | None,
+    *,
+    av1_only: bool = False,
+    error: str | None = None,
+    result: str | None = None,
 ) -> str:
     params = []
     if min_gb is not None:
         params.append(f"min_gb={min_gb}")
     if max_gb is not None:
         params.append(f"max_gb={max_gb}")
+    if av1_only:
+        params.append("av1_only=true")
     if error:
         params.append(f"redownload_error={quote(error)}")
     if result:
@@ -1126,6 +1167,7 @@ def log_redownload(
     quality_profile_id: str = Form(""),
     min_gb: float | None = Form(None),
     max_gb: float | None = Form(None),
+    av1_only: str | None = Form(None),
 ):
     """The Log page's per-file Redownload button. Depending on what Radarr
     currently knows about this file (see _classify_redownload): deletes a
@@ -1158,18 +1200,23 @@ def log_redownload(
             _min_reduction_ratio(app),
         )
     except ValueError as exc:
-        return RedirectResponse(_log_redirect_url(min_gb, max_gb, error=str(exc)), status_code=303)
+        return RedirectResponse(
+            _log_redirect_url(min_gb, max_gb, av1_only=bool(av1_only), error=str(exc)), status_code=303
+        )
     except httpx.HTTPError:
         logger.exception("redownload failed for app %r, path %r", app_id, path)
         return RedirectResponse(
-            _log_redirect_url(min_gb, max_gb, error="Could not reach Radarr -- see the server log."),
+            _log_redirect_url(
+                min_gb, max_gb, av1_only=bool(av1_only), error="Could not reach Radarr -- see the server log."
+            ),
             status_code=303,
         )
     finally:
         client.close()
 
     return RedirectResponse(
-        _log_redirect_url(min_gb, max_gb, result=f"Redownload: {outcome}."), status_code=303
+        _log_redirect_url(min_gb, max_gb, av1_only=bool(av1_only), result=f"Redownload: {outcome}."),
+        status_code=303,
     )
 
 
@@ -1179,6 +1226,7 @@ def log_redownload_bulk(
     quality_profile_id: str = Form(""),
     min_gb: float | None = Form(None),
     max_gb: float | None = Form(None),
+    av1_only: str | None = Form(None),
 ):
     """The Log page's checkbox-driven bulk redownload. Each `paths` value
     is "<app_id>|<path>" -- every row's checkbox is unchecked by default
@@ -1193,7 +1241,9 @@ def log_redownload_bulk(
     """
     if not paths:
         return RedirectResponse(
-            _log_redirect_url(min_gb, max_gb, error="No files were checked -- nothing to redownload."),
+            _log_redirect_url(
+                min_gb, max_gb, av1_only=bool(av1_only), error="No files were checked -- nothing to redownload."
+            ),
             status_code=303,
         )
     files_by_path = {(f["app_id"], f["path"]): f for f in movie_library_cache.files}
@@ -1280,7 +1330,95 @@ def log_redownload_bulk(
         if had_request_error:
             reasons.append("a Radarr request failed or timed out for some")
         result += f" ({'; '.join(reasons)}) -- see the server log." if reasons else "."
-    return RedirectResponse(_log_redirect_url(min_gb, max_gb, result=result), status_code=303)
+    return RedirectResponse(
+        _log_redirect_url(min_gb, max_gb, av1_only=bool(av1_only), result=result), status_code=303
+    )
+
+
+@router.post("/log/recode-bulk")
+def log_recode_bulk(
+    paths: list[str] = Form(default=[]),
+    min_gb: float | None = Form(None),
+    max_gb: float | None = Form(None),
+    av1_only: str | None = Form(None),
+):
+    """The Log page's checkbox-driven bulk GPU recode -- same `paths`
+    convention ("<app_id>|<path>") and the same checkboxes as the
+    Redownload bulk form above (two submit buttons sharing one set of
+    checked rows via `formaction`, see log.html). Nothing is transcoded
+    here directly: this only enqueues a `recode_jobs` row per checked
+    file -- fast, so it's safe to run inline in the request, unlike the
+    actual GPU encode itself (minutes per file) which jobs/recode.py's
+    background loop processes one at a time, sequentially.
+
+    Gated server-side on Settings -> General's `transcode_av1`, not just
+    hidden in the template -- the checkbox is what "enables the recoding
+    feature via GPU" means; this route must refuse to even queue anything
+    while it's off, the same way the Library page hides the button then.
+    A checked file that isn't actually AV1-coded (possible since this
+    button is available from any filtered view, not just the AV1 one) is
+    silently skipped and counted, never queued -- there's nothing for a
+    GPU recode to do to a file that isn't AV1.
+    """
+    with session(settings.db_path) as conn:
+        enabled_row = conn.execute("SELECT value FROM settings WHERE key = 'transcode_av1'").fetchone()
+        if not enabled_row or enabled_row["value"] != "true":
+            return RedirectResponse(
+                _log_redirect_url(
+                    min_gb,
+                    max_gb,
+                    av1_only=bool(av1_only),
+                    error="GPU recode is disabled -- enable it in Settings -> General first.",
+                ),
+                status_code=303,
+            )
+
+        if not paths:
+            return RedirectResponse(
+                _log_redirect_url(
+                    min_gb, max_gb, av1_only=bool(av1_only), error="No files were checked -- nothing to recode."
+                ),
+                status_code=303,
+            )
+
+        queued = 0
+        skipped_not_av1 = 0
+        skipped_missing = 0
+        for raw in paths:
+            app_id_str, _, path = raw.partition("|")
+            try:
+                app_id = int(app_id_str)
+            except ValueError:
+                continue
+            file_path = Path(path)
+            if not file_path.is_file():
+                skipped_missing += 1
+                continue
+            if not transcode.is_av1(file_path):
+                skipped_not_av1 += 1
+                continue
+            conn.execute(
+                "INSERT INTO recode_jobs (app_id, path, original_size_bytes) VALUES (?, ?, ?)",
+                (app_id, path, file_path.stat().st_size),
+            )
+            queued += 1
+
+    result_parts = []
+    if queued:
+        result_parts.append(
+            f"Queued {queued} file{'s' if queued != 1 else ''} for GPU recode -- see Recent recodes below."
+        )
+    if skipped_not_av1:
+        result_parts.append(f"Skipped {skipped_not_av1} non-AV1 file{'s' if skipped_not_av1 != 1 else ''}.")
+    if skipped_missing:
+        result_parts.append(f"Skipped {skipped_missing} missing file{'s' if skipped_missing != 1 else ''}.")
+    if not result_parts:
+        result_parts.append("Nothing was queued.")
+
+    return RedirectResponse(
+        _log_redirect_url(min_gb, max_gb, av1_only=bool(av1_only), result=" ".join(result_parts)),
+        status_code=303,
+    )
 
 
 def _duplicates_redirect_url(*, error: str | None = None, result: str | None = None) -> str:
