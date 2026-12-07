@@ -3,7 +3,14 @@ import pytest
 from relocarr.arr.base import QueueEntry
 from relocarr.clients.base import Torrent
 from relocarr.db import init_db, session
-from relocarr.jobs.scheduler import _bwlimit_mbps, _poll_interval, run_app_seal_tick, run_app_tick
+from relocarr.jobs.scheduler import (
+    _bwlimit_mbps,
+    _poll_interval,
+    _transcode_safety_margin,
+    run_app_seal_tick,
+    run_app_tick,
+)
+from relocarr.transfer.transcode import SAFETY_MARGIN_DEFAULT
 
 from .fakes import FakeArrApp, FakeDownloadClient
 
@@ -210,3 +217,22 @@ def test_bwlimit_mbps_falls_back_to_none_on_missing_blank_or_non_numeric():
 def test_bwlimit_mbps_falls_back_to_none_on_zero_or_negative():
     assert _bwlimit_mbps({"bwlimit_mbps": "0"}) is None
     assert _bwlimit_mbps({"bwlimit_mbps": "-5"}) is None
+
+
+def test_transcode_safety_margin_reads_a_valid_override():
+    assert _transcode_safety_margin({"transcode_safety_margin": "0.9"}) == 0.9
+
+
+def test_transcode_safety_margin_falls_back_to_default_on_missing_blank_or_non_numeric():
+    assert _transcode_safety_margin({}) == SAFETY_MARGIN_DEFAULT
+    assert _transcode_safety_margin({"transcode_safety_margin": ""}) == SAFETY_MARGIN_DEFAULT
+    assert _transcode_safety_margin({"transcode_safety_margin": "not a number"}) == SAFETY_MARGIN_DEFAULT
+
+
+def test_transcode_safety_margin_falls_back_to_default_on_out_of_range():
+    # Zero or negative would zero out (or invert) the video bitrate budget;
+    # above 1.0 would let compute_bitrate_budget size the output past the
+    # source file -- the exact thing this setting exists to prevent.
+    assert _transcode_safety_margin({"transcode_safety_margin": "0"}) == SAFETY_MARGIN_DEFAULT
+    assert _transcode_safety_margin({"transcode_safety_margin": "-0.5"}) == SAFETY_MARGIN_DEFAULT
+    assert _transcode_safety_margin({"transcode_safety_margin": "1.5"}) == SAFETY_MARGIN_DEFAULT

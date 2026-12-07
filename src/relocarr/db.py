@@ -107,6 +107,16 @@ DEFAULT_SETTINGS = {
                             # writes, not the *arr app driving them.
     "plex_base_url": "",  # empty = not configured yet; see plex.py
     "plex_token": "",
+    "transcode_av1": "false",  # opt-in, NVENC-only -- see transfer/transcode.py
+                                # and jobs/machine.py's advance_transcode. Off
+                                # by default: most users have no GPU passthrough
+                                # wired into Docker at all, and this is a niche
+                                # fix for a specific playback-device decode gap,
+                                # not something safe to assume everyone wants.
+    "transcode_safety_margin": "0.85",  # headroom against VBR drift when
+                                         # computing the video bitrate budget --
+                                         # see transfer/transcode.py's
+                                         # compute_bitrate_budget.
 }
 
 

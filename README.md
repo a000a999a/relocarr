@@ -15,7 +15,7 @@ See [PLAN.md](PLAN.md) for the full design and the rationale behind it.
 relocarr only moves, renames, and cleans up files that your own Radarr/Sonarr setup has already imported -- it contains no media, trackers, or sources of its own, and is meant for content you already have the rights to.
 
 
-**Status: v1.4.0 — stable, running real production traffic since v0.1.0.** Every core piece
+**Status: v1.5.0 — stable, running real production traffic since v0.1.0.** Every core piece
 (webhook receiver, job state machine, removal gate, download-client watcher, scheduler, Preflight
 page, Docker image) plus the Redownload, Queue, and Library-page tooling built since the initial
 release (PLAN.md §19) is implemented, tested, and has handled real imports end to end — see
@@ -95,6 +95,22 @@ pipeline can miss:
   restart left real imports sitting in staging with no job at all, never copied anywhere) nothing
   else would ever notice. Scans Radarr's own movie list directly for a file with no matching job
   and creates one — from there it's picked up by the normal pipeline like any other import.
+
+### AV1 transcode (optional, NVIDIA GPU only)
+
+Off by default (Settings → General). When enabled, an AV1-coded file is re-encoded to HEVC via
+NVIDIA NVENC before it's copied to the target — useful if your playback device can decode HEVC
+but not AV1. Sized against a bitrate budget so the result never exceeds the original file's size
+(a hard, non-configurable check); any failure — no usable GPU encoder found, the encode itself
+failing, or a verification mismatch — leaves the original file untouched and the import proceeds
+normally, never blocked.
+
+**Known constraints:** NVIDIA GPU with NVENC HEVC support only (no AMD/Intel/CPU-only encode);
+AV1→HEVC is the only supported codec pair; encoder settings aren't user-configurable, only the
+feature flag and a safety margin are. A reasonably modern driver (roughly ≥610) works with the
+ffmpeg already bundled in the image; an older/datacenter GPU on a frozen driver branch may need a
+custom-compiled ffmpeg instead — see [`docs/av1-transcode.md`](docs/av1-transcode.md). Full
+rationale and the complete constraints list: PLAN.md §19.
 
 ### Log
 

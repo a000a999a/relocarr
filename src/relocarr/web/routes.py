@@ -32,6 +32,7 @@ from ..library import parse_title_year
 from ..plex import cache as plex_quality_cache
 from ..transfer.layout import compute_target_path
 from ..transfer.safety import PathSafetyError, assert_distinct_roots
+from ..transfer.transcode import SAFETY_MARGIN_DEFAULT
 from ..version_check import cache as version_check_cache
 from ..version_check import is_newer
 
@@ -462,6 +463,8 @@ def settings_general_submit(
     sidecar_extensions: str = Form(...),
     verify_mode: str = Form(...),
     bwlimit_mbps: str = Form(...),
+    transcode_av1: str | None = Form(None),
+    transcode_safety_margin: str | None = Form(None),
 ):
     values = {
         "dry_run": "true" if dry_run else "false",
@@ -469,6 +472,8 @@ def settings_general_submit(
         "sidecar_extensions": sidecar_extensions,
         "verify_mode": verify_mode,
         "bwlimit_mbps": bwlimit_mbps,
+        "transcode_av1": "true" if transcode_av1 else "false",
+        "transcode_safety_margin": transcode_safety_margin or str(SAFETY_MARGIN_DEFAULT),
     }
     with session(settings.db_path) as conn:
         for key, value in values.items():

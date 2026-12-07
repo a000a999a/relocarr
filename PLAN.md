@@ -957,3 +957,60 @@ how much of a shared disk any one app's folder specifically accounts for. Two ad
   load either way.
 
 Version bumped 1.2.0 -> 1.3.0. 13 new tests, 346 passing.
+
+**AV1 transcode before copy (2026-12-07).** An optional pre-step, run on the same `IMPORTED`-row
+pass as `advance_copy` rather than as its own persisted `jobs.state` value (a dedicated
+`TRANSCODING` state would need a migration of the `jobs.state` CHECK constraint against a
+database that may already hold real rows — deferred rather than risked; the practical
+consequence is a log line, not a DB-visible state, for "this job is transcoding right now").
+Motivated by a real playback-device decode gap, not added speculatively: an AV1-coded file lands
+fine in the library but a hardware-constrained playback device (no AV1 decode, HEVC decode only)
+can't play it smoothly. `jobs/machine.py`'s `advance_transcode` checks the primary video stream
+via ffprobe; a non-AV1 file (the overwhelming majority) is one cheap probe call and otherwise a
+no-op. An AV1 file is re-encoded to HEVC via NVIDIA NVENC (`transfer/transcode.py`), sized against
+a bitrate budget computed from the source's *actual* non-video (audio+subtitle+cover-art) byte
+footprint — confirmed necessary live the same day, against a batch of 17 real AV1 movies: a flat
+per-audio-stream reserve badly underestimated 3 subtitle-heavy releases (one carried 41 subtitle
+tracks, 53% of its total size between audio and subtitles combined), overshooting the "output
+must not exceed source size" requirement by up to 33% before this fix. That size requirement is
+a hard, non-configurable gate (`verify_transcode`): duration must match, the output codec must
+actually be `hevc`, and the output must not be larger than the source — a replacement is only
+renamed over the original once all three pass. Any failure at any step — encoder unavailable,
+encode failure, verification failure — leaves the original file untouched and the job proceeds
+to `advance_copy` exactly as if the feature were off; "zero data loss" outranks "smaller file"
+every time.
+
+Known constraints (by design, not oversights — candidates for a future roadmap item if demand
+shows up):
+
+* **NVIDIA NVENC only.** No AMD (VAAPI/AMF) or Intel (QSV) backend, and no CPU-only (`libx265`)
+  fallback. `hevc_nvenc_available()` is a runtime capability probe (actually opens the encoder
+  against a throwaway clip, not just a `grep` of `ffmpeg -encoders`), so an enabled flag on a
+  machine with no usable NVIDIA GPU encoder is safe but inert — every AV1 file just passes
+  through untranscoded, loudly logged, rather than failing closed or crashing the worker loop.
+* **Encoder settings are fixed**, not exposed via Settings: preset `p7`, tune `hq`, rate control
+  `vbr`, 1.3x/2.0x maxrate/bufsize multipliers. Only the safety margin (default 0.85) and the
+  feature flag itself are configurable (Settings → General) — more knobs for an opt-in feature
+  whose whole value is "safe and bounded" felt like more ways to misconfigure it than value
+  added, for a first cut.
+* **Source/target codec pair is fixed:** AV1 in, HEVC out — this specific deployment's actual
+  decode gap, not a general "any codec to any codec" transcode system. Generalizing
+  `is_av1()`/`transcode_to_hevc()` to configurable source-codec-list/target-codec would be
+  straightforward later if a different decode gap shows up, but wasn't built speculatively.
+* **No GPU device selection setting** — deliberately deferred to the standard
+  `NVIDIA_VISIBLE_DEVICES`/`NVIDIA_DRIVER_CAPABILITIES` Docker/NVIDIA conventions rather than a
+  relocarr-specific one, so it composes with however a user already manages multi-GPU Docker
+  hosts instead of relocarr inventing its own.
+* **Stock Debian `ffmpeg` (now in the Dockerfile) only covers the common case** — a reasonably
+  modern NVIDIA driver (roughly ≥610). An older/datacenter GPU on a frozen driver branch
+  reporting an older NVENC API version (confirmed live against a Tesla V100 on driver
+  580.196.07, reporting NVENC API 13.0 against a required 13.1) needs a custom-compiled ffmpeg
+  pinned to a matching `nv-codec-headers` tag instead — see `docs/av1-transcode.md` for the
+  recipe. Deliberately not baked into the default image: it would be dead weight (and an
+  unredistributable-license surprise, `--enable-nonfree`) for every user who doesn't need it.
+
+New module `transfer/transcode.py`; `tests/test_transcode.py` (unit tests against mocked
+subprocess calls, same pattern as `tests/test_copier.py` — no real GPU in CI) plus wiring tests
+in `tests/test_machine.py` and `tests/test_scheduler.py`.
+
+Version bumped 1.4.0 -> 1.5.0 (new setting = feature, not just a fix). 15 new tests, 381 passing.

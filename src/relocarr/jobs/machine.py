@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ..arr.base import ArrApp
 from ..library import remove_larger_duplicates
+from ..transfer import transcode
 from ..transfer.copier import rsync_copy, verify
 from ..transfer.health import probe_destination
 from ..transfer.layout import sidecar_paths
@@ -50,6 +51,114 @@ def _schedule_retry(conn: sqlite3.Connection, job: sqlite3.Row, *, error: str) -
         (error, retry_count, f"+{backoff_minutes} minutes", job["id"]),
     )
     conn.commit()
+
+
+def advance_transcode(
+    conn: sqlite3.Connection,
+    job: sqlite3.Row,
+    *,
+    enabled: bool,
+    safety_margin: float,
+    ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
+    dry_run: bool = False,
+) -> None:
+    """IMPORTED -> IMPORTED: an optional pre-step run before advance_copy,
+    on the same IMPORTED-row pass, rather than its own persisted jobs.state
+    value. A dedicated TRANSCODING state would need a migration of the
+    jobs.state CHECK constraint on a database that may already hold real
+    rows -- deferred deliberately (see README's "AV1 transcode: known
+    constraints" section) rather than risked here. The practical
+    consequence: there is no DB-visible "this job is transcoding right
+    now" state, only log lines -- acceptable for a first cut of an opt-in
+    feature, revisit if that observability gap turns out to matter.
+
+    Opt-in (Settings -> General, default off) and NVENC-only -- see
+    transfer/transcode.py's module docstring for why. Disabled, or a
+    source file that isn't AV1, is a single cheap ffprobe call and
+    otherwise a no-op: this must never add meaningful latency to the
+    overwhelming majority (non-AV1) case.
+
+    Never blocks the import on failure, by design: if the feature is
+    enabled but no usable NVENC is found (wrong/no GPU, driver too old,
+    no --gpus passthrough), or the transcode itself fails verification,
+    the ORIGINAL file is left untouched and the job proceeds to
+    advance_copy exactly as if the feature were off. A new file size
+    exceeding the original, a codec/duration mismatch, or any ffmpeg
+    failure are all treated identically: log loudly, keep the source,
+    move on -- "zero data loss" outranks "smaller file" every time.
+
+    Naturally idempotent: if a prior tick already replaced the file with
+    its HEVC version, is_av1() now returns False and this is a no-op --
+    no separate "already transcoded" bookkeeping needed.
+
+    The replacement itself uses a temp name on the *same* staging
+    directory as source_path, verified before an atomic rename over it --
+    the same crash-safety pattern transfer/copier.py's rsync_copy relies
+    on (a crash mid-encode leaves an orphaned temp file next to an
+    untouched original, never a half-written original).
+
+    On success, jobs.size_bytes is updated in place to the new (smaller)
+    size -- advance_clean's remove_larger_duplicates compares sibling
+    files against this column, and a stale pre-transcode value would make
+    that comparison wrong (missing a real larger duplicate, or worse,
+    flagging a sibling as "larger" against a size that no longer reflects
+    what's actually on disk).
+    """
+    if not enabled or dry_run:
+        return
+
+    source = Path(job["source_path"])
+    if not transcode.is_av1(source, ffprobe_bin=ffprobe_bin):
+        return
+
+    probe = transcode.hevc_nvenc_available(ffmpeg_bin=ffmpeg_bin)
+    if not probe.ok:
+        logger.warning(
+            "AV1 transcode enabled but no usable NVENC encoder found (%s); "
+            "passing %s through untranscoded", probe.error, source,
+        )
+        return
+
+    duration = transcode.probe_duration_seconds(source, ffprobe_bin=ffprobe_bin)
+    if duration is None:
+        logger.warning("could not read duration for %s; passing through untranscoded", source)
+        return
+
+    nonvideo_bytes = transcode.measure_nonvideo_bytes(source, ffmpeg_bin=ffmpeg_bin)
+    if nonvideo_bytes is None:
+        logger.warning("could not measure non-video stream size for %s; passing through untranscoded", source)
+        return
+
+    budget = transcode.compute_bitrate_budget(
+        total_size_bytes=source.stat().st_size,
+        nonvideo_bytes=nonvideo_bytes,
+        duration_seconds=duration,
+        safety_margin=safety_margin,
+    )
+
+    temp_dest = source.with_name(f".{source.name}.transcoding.mkv")
+    result = transcode.transcode_to_hevc(source, temp_dest, budget, ffmpeg_bin=ffmpeg_bin)
+    if not result.ok:
+        logger.warning("AV1 transcode failed for %s: %s; passing through untranscoded", source, result.error)
+        temp_dest.unlink(missing_ok=True)
+        return
+
+    check = transcode.verify_transcode(source, temp_dest, ffprobe_bin=ffprobe_bin)
+    if not check.ok:
+        logger.warning("AV1 transcode verification failed for %s: %s; passing through untranscoded", source, check.error)
+        temp_dest.unlink(missing_ok=True)
+        return
+
+    new_size = temp_dest.stat().st_size
+    old_size = job["size_bytes"]
+    temp_dest.replace(source)
+    conn.execute("UPDATE jobs SET size_bytes = ? WHERE id = ?", (new_size, job["id"]))
+    conn.commit()
+    logger.info(
+        "AV1 transcode OK for %s: %d -> %d bytes (saved %d)",
+        source, old_size, new_size, old_size - new_size,
+    )
 
 
 def advance_copy(

@@ -28,6 +28,27 @@
     protects whatever's actually receiving the writes.
   </p>
 
+  <label><input type="checkbox" name="transcode_av1" {% if settings.transcode_av1 == 'true' %}checked{% endif %}> Transcode AV1 to HEVC before copying (NVIDIA GPU only)</label>
+  <p style="color: var(--text-dim); font-size: 12px; margin: 4px 0 0;">
+    Known constraint, not a bug: requires an NVIDIA GPU with NVENC HEVC encode
+    support and a working <code>nvidia-container-toolkit</code> passthrough into
+    this container. AMD/Intel GPU encode and CPU-only encode are not supported
+    in this version. If enabled without a usable NVIDIA encoder, this is safe
+    but inert -- every AV1 file is logged and passed through untranscoded,
+    nothing is blocked or lost. See the README's "AV1 transcode: known
+    constraints" section.
+  </p>
+
+  <label for="transcode_safety_margin">Transcode safety margin (0.0-1.0)</label>
+  <input type="number" name="transcode_safety_margin" id="transcode_safety_margin" min="0.01" max="1" step="0.01" value="{{ settings.transcode_safety_margin }}">
+  <p style="color: var(--text-dim); font-size: 12px; margin: 4px 0 0;">
+    Headroom against bitrate drift when sizing the transcoded video stream, so
+    the result stays under the original file's size -- that check is a hard
+    gate, not itself configurable. Lower is safer (smaller output, more margin
+    for error); higher trades some of that margin for closer-to-original
+    quality.
+  </p>
+
   <button type="submit">Save</button>
 </form>
 {% endblock %}
