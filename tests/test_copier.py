@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-from relocarr.transfer.copier import rsync_copy, verify
+from relocarr.transfer.copier import parse_bwlimit_mbps, rsync_copy, verify
 
 pytestmark = pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
 
@@ -119,3 +119,20 @@ def test_rsync_copy_reports_error_for_missing_source(tmp_path):
     # despite rsync using the same exit code (23) for genuine transient
     # partial-transfer failures -- confirmed live while building this module.
     assert not result.transient
+
+
+def test_parse_bwlimit_mbps_reads_a_valid_override():
+    assert parse_bwlimit_mbps("25") == 25
+
+
+def test_parse_bwlimit_mbps_falls_back_to_none_on_missing_blank_or_non_numeric():
+    # None here means "let rsync_copy's own 10 MB/s default apply" -- never
+    # a literal 0, which rsync's own --bwlimit treats as uncapped.
+    assert parse_bwlimit_mbps(None) is None
+    assert parse_bwlimit_mbps("") is None
+    assert parse_bwlimit_mbps("not a number") is None
+
+
+def test_parse_bwlimit_mbps_falls_back_to_none_on_zero_or_negative():
+    assert parse_bwlimit_mbps("0") is None
+    assert parse_bwlimit_mbps("-5") is None

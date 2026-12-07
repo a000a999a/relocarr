@@ -119,6 +119,23 @@ def rsync_copy(
     return CopyResult(ok=False, error=message, transient=transient)
 
 
+def parse_bwlimit_mbps(raw: str | None) -> int | None:
+    """Parses Settings -> General's rsync throttle override. Not validated
+    at write time -- validated here, every read, so a bad/missing/non-positive
+    value can never reach rsync_copy as a literal "0" (which rsync treats as
+    *uncapped*, the exact OOM risk this setting exists to prevent) -- falls
+    back to None, which rsync_copy's own default (_DEFAULT_BWLIMIT_MBPS) then
+    applies. Shared by the import pipeline (jobs/scheduler.py) and GPU
+    recode (jobs/recode.py) -- both ultimately write back to the same
+    RAM-constrained destination this setting protects.
+    """
+    try:
+        value = int(raw)
+        return value if value > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def verify(source: Path, dest: Path, mode: str) -> CopyResult:
     """size (default) or checksum verification, per PLAN.md Section 12."""
     if not dest.exists():

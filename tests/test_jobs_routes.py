@@ -808,3 +808,78 @@ def test_reconcile_create_with_nothing_checked_creates_nothing(client):
     resp = client.post("/jobs/reconcile-missing/create", data={}, follow_redirects=False)
     assert resp.status_code == 303
     assert "error=" in resp.headers["location"]
+
+
+def _insert_app() -> int:
+    with session(app_settings.db_path) as conn:
+        return conn.execute(
+            """INSERT INTO apps (kind, name, base_url, api_key, webhook_token, staging_root, target_root)
+               VALUES ('radarr', 'Radarr', 'http://x', 'key', 'token', '/s', '/t')"""
+        ).lastrowid
+
+
+def test_jobs_list_includes_gpu_recode_jobs_tagged_gpu(client):
+    app_id = _insert_app()
+    with session(app_settings.db_path) as conn:
+        conn.execute(
+            "INSERT INTO recode_jobs (app_id, path, original_size_bytes, status) VALUES (?, '/t/a.mkv', 1000, 'QUEUED')",
+            (app_id,),
+        )
+        conn.execute(
+            """INSERT INTO recode_jobs (app_id, path, original_size_bytes, new_size_bytes, status)
+               VALUES (?, '/t/b.mkv', 2000, 1000, 'DONE')""",
+            (app_id,),
+        )
+
+    resp = client.get("/jobs")
+    assert resp.status_code == 200
+    assert "a.mkv" in resp.text
+    assert "b.mkv" in resp.text
+    assert "50.0% saved" in resp.text  # b.mkv saved half its size
+    assert resp.text.count("<td>GPU</td>") == 2  # shown as the actor, not the owning app's name
+
+
+def test_jobs_list_shows_kept_original_note_for_non_av1_recode(client):
+    app_id = _insert_app()
+    with session(app_settings.db_path) as conn:
+        conn.execute(
+            """INSERT INTO recode_jobs
+               (app_id, path, original_size_bytes, new_size_bytes, new_path, status)
+               VALUES (?, '/t/movie.mp4', 2000, 1000, '/t/movie.mkv', 'DONE')""",
+            (app_id,),
+        )
+
+    resp = client.get("/jobs")
+    assert resp.status_code == 200
+    assert "/t/movie.mkv" in resp.text  # the new file is the primary path shown
+    assert "original kept: /t/movie.mp4" in resp.text
+
+
+def test_jobs_list_shows_failed_recode_job_with_danger_badge(client):
+    app_id = _insert_app()
+    with session(app_settings.db_path) as conn:
+        conn.execute(
+            """INSERT INTO recode_jobs (app_id, path, original_size_bytes, status, error)
+               VALUES (?, '/t/c.mkv', 1000, 'FAILED', 'no usable NVENC encoder')""",
+            (app_id,),
+        )
+
+    resp = client.get("/jobs")
+    assert resp.status_code == 200
+    assert "no usable NVENC encoder" in resp.text
+    assert 'background: var(--btn-danger);">FAILED' in resp.text
+
+
+def test_jobs_filter_by_state_queued_shows_only_recode_jobs(client):
+    _insert_app_and_job("IMPORTED")
+    app_id = _insert_app()
+    with session(app_settings.db_path) as conn:
+        conn.execute(
+            "INSERT INTO recode_jobs (app_id, path, original_size_bytes, status) VALUES (?, '/t/a.mkv', 1000, 'QUEUED')",
+            (app_id,),
+        )
+
+    resp = client.get("/jobs?state=QUEUED")
+    assert resp.status_code == 200
+    assert "a.mkv" in resp.text
+    assert resp.text.count("<tr>") == 2  # header row + the one QUEUED recode row

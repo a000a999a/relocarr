@@ -11,6 +11,8 @@ from relocarr.jobs.recode import (
     process_recode_job,
     run_recode_queue_forever,
 )
+from relocarr.transfer import copier
+from relocarr.transfer.copier import CopyResult
 from relocarr.transfer.transcode import BitrateBudget, ProbeResult, TranscodeResult
 
 
@@ -48,7 +50,7 @@ def test_process_recode_job_fails_when_file_missing(db_path, tmp_path):
 
     with session(db_path) as conn:
         job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
-        process_recode_job(conn, job, safety_margin=0.85)
+        process_recode_job(conn, job, safety_margin=0.85, staging_dir=tmp_path / "staging")
 
     job = _get_recode_job(db_path, job_id)
     assert job["status"] == "FAILED"
@@ -64,7 +66,7 @@ def test_process_recode_job_fails_when_codec_cannot_be_determined(db_path, tmp_p
     with patch("relocarr.transfer.transcode.get_video_codec", return_value=None):
         with session(db_path) as conn:
             job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
-            process_recode_job(conn, job, safety_margin=0.85)
+            process_recode_job(conn, job, safety_margin=0.85, staging_dir=tmp_path / "staging")
 
     job = _get_recode_job(db_path, job_id)
     assert job["status"] == "FAILED"
@@ -80,7 +82,7 @@ def test_process_recode_job_fails_when_source_already_hevc(db_path, tmp_path):
     with patch("relocarr.transfer.transcode.get_video_codec", return_value="hevc"):
         with session(db_path) as conn:
             job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
-            process_recode_job(conn, job, safety_margin=0.85)
+            process_recode_job(conn, job, safety_margin=0.85, staging_dir=tmp_path / "staging")
 
     job = _get_recode_job(db_path, job_id)
     assert job["status"] == "FAILED"
@@ -102,7 +104,7 @@ def test_process_recode_job_fails_when_no_usable_nvenc(db_path, tmp_path):
     ):
         with session(db_path) as conn:
             job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
-            process_recode_job(conn, job, safety_margin=0.85)
+            process_recode_job(conn, job, safety_margin=0.85, staging_dir=tmp_path / "staging")
 
     job = _get_recode_job(db_path, job_id)
     assert job["status"] == "FAILED"
@@ -133,7 +135,7 @@ def test_process_recode_job_fails_on_verification_failure(db_path, tmp_path):
     ):
         with session(db_path) as conn:
             job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
-            process_recode_job(conn, job, safety_margin=0.85)
+            process_recode_job(conn, job, safety_margin=0.85, staging_dir=tmp_path / "staging")
 
     job = _get_recode_job(db_path, job_id)
     assert job["status"] == "FAILED"
@@ -168,7 +170,7 @@ def test_process_recode_job_replaces_source_and_records_new_size_on_success(db_p
     ):
         with session(db_path) as conn:
             job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
-            process_recode_job(conn, job, safety_margin=0.85)
+            process_recode_job(conn, job, safety_margin=0.85, staging_dir=tmp_path / "staging")
 
     job = _get_recode_job(db_path, job_id)
     assert job["status"] == "DONE"
@@ -176,8 +178,8 @@ def test_process_recode_job_replaces_source_and_records_new_size_on_success(db_p
     assert job["finished_at"] is not None
     assert job["new_path"] == str(source)  # AV1 still replaces in place
     assert source.read_bytes() == b"smaller hevc data"  # replaced in place
-    # no stray temp file left behind next to the (now-replaced) source
-    assert not (tmp_path / ".movie.mkv.recoding.mkv").exists()
+    # staged local copies are cleaned up after the job finishes
+    assert list((tmp_path / "staging").iterdir()) == []
 
 
 def test_process_recode_job_uses_cq_mode_for_non_av1_source(db_path, tmp_path):
@@ -208,7 +210,7 @@ def test_process_recode_job_uses_cq_mode_for_non_av1_source(db_path, tmp_path):
     ):
         with session(db_path) as conn:
             job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
-            process_recode_job(conn, job, safety_margin=0.85, cq=30)
+            process_recode_job(conn, job, safety_margin=0.85, cq=30, staging_dir=tmp_path / "staging")
 
     job = _get_recode_job(db_path, job_id)
     assert job["status"] == "DONE"
@@ -223,7 +225,132 @@ def test_process_recode_job_uses_cq_mode_for_non_av1_source(db_path, tmp_path):
     assert job["new_path"] == str(expected_new_path)
     assert source.read_bytes() == original_bytes  # original untouched
     assert expected_new_path.read_bytes() == b"smaller hevc data"
-    assert not (tmp_path / ".movie.mp4.recoding.mkv").exists()
+    # staged local copies are cleaned up after the job finishes
+    assert list((tmp_path / "staging").iterdir()) == []
+
+
+def test_process_recode_job_encodes_a_staged_local_copy_not_the_nas_source(db_path, tmp_path):
+    app_id = _insert_app(db_path)
+    source = tmp_path / "movie.mkv"
+    source.write_bytes(b"fake av1 data")
+    job_id = _insert_recode_job(db_path, app_id, source, source.stat().st_size)
+    staging_dir = tmp_path / "staging"
+    budget = BitrateBudget(video_bps=1000, maxrate_bps=1300, bufsize_bps=2000)
+
+    encode_paths = {}
+    verify_paths = {}
+
+    def fake_transcode(src, dest, budget=None, **kwargs):
+        encode_paths["src"] = Path(src)
+        encode_paths["dest"] = Path(dest)
+        Path(dest).write_bytes(b"smaller hevc data")
+        return TranscodeResult(ok=True)
+
+    def fake_verify(src, dest, **kwargs):
+        verify_paths["src"] = Path(src)
+        verify_paths["dest"] = Path(dest)
+        return TranscodeResult(ok=True)
+
+    with patch(
+        "relocarr.transfer.transcode.get_video_codec", return_value="av1"
+    ), patch(
+        "relocarr.transfer.transcode.hevc_nvenc_available", return_value=ProbeResult(ok=True)
+    ), patch("relocarr.transfer.transcode.probe_duration_seconds", return_value=10.0), patch(
+        "relocarr.transfer.transcode.measure_nonvideo_bytes", return_value=10
+    ), patch(
+        "relocarr.transfer.transcode.compute_bitrate_budget", return_value=budget
+    ), patch(
+        "relocarr.transfer.transcode.transcode_to_hevc", side_effect=fake_transcode
+    ), patch(
+        "relocarr.transfer.transcode.verify_transcode", side_effect=fake_verify
+    ):
+        with session(db_path) as conn:
+            job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
+            process_recode_job(conn, job, safety_margin=0.85, staging_dir=staging_dir)
+
+    job = _get_recode_job(db_path, job_id)
+    assert job["status"] == "DONE"
+    # the GPU encode and its verification both ran against staged local
+    # copies -- never source's own NAS path -- confirming the whole
+    # point of staging: no sustained read/write against the NAS mount
+    # for the encode's duration.
+    for path in (encode_paths["src"], encode_paths["dest"], verify_paths["src"], verify_paths["dest"]):
+        assert path != source
+        assert path.is_relative_to(staging_dir)
+    # only replaced at the very end, via the stage-up transfer
+    assert source.read_bytes() == b"smaller hevc data"
+
+
+def test_process_recode_job_fails_when_stage_down_fails(db_path, tmp_path):
+    app_id = _insert_app(db_path)
+    source = tmp_path / "movie.mkv"
+    source.write_bytes(b"fake av1 data")
+    job_id = _insert_recode_job(db_path, app_id, source, source.stat().st_size)
+
+    with patch(
+        "relocarr.transfer.transcode.get_video_codec", return_value="av1"
+    ), patch(
+        "relocarr.transfer.transcode.hevc_nvenc_available", return_value=ProbeResult(ok=True)
+    ), patch(
+        "relocarr.jobs.recode.copier.rsync_copy",
+        return_value=CopyResult(ok=False, error="connection reset"),
+    ) as mock_rsync:
+        with session(db_path) as conn:
+            job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
+            process_recode_job(conn, job, safety_margin=0.85, staging_dir=tmp_path / "staging")
+
+    mock_rsync.assert_called_once()  # never reached the stage-up call
+    job = _get_recode_job(db_path, job_id)
+    assert job["status"] == "FAILED"
+    assert "could not stage source locally" in job["error"]
+    assert "connection reset" in job["error"]
+    assert source.read_bytes() == b"fake av1 data"  # untouched
+
+
+def test_process_recode_job_fails_when_stage_up_fails(db_path, tmp_path):
+    app_id = _insert_app(db_path)
+    source = tmp_path / "movie.mkv"
+    source.write_bytes(b"fake av1 data")
+    job_id = _insert_recode_job(db_path, app_id, source, source.stat().st_size)
+    staging_dir = tmp_path / "staging"
+    budget = BitrateBudget(video_bps=1000, maxrate_bps=1300, bufsize_bps=2000)
+
+    def fake_transcode(src, dest, budget=None, **kwargs):
+        Path(dest).write_bytes(b"smaller hevc data")
+        return TranscodeResult(ok=True)
+
+    real_rsync_copy = copier.rsync_copy
+
+    def fake_rsync_copy(source_arg, dest_arg, **kwargs):
+        if Path(dest_arg) == source:  # the stage-up leg, writing back to the NAS path
+            return CopyResult(ok=False, error="destination unreachable")
+        return real_rsync_copy(source_arg, dest_arg, **kwargs)
+
+    with patch(
+        "relocarr.transfer.transcode.get_video_codec", return_value="av1"
+    ), patch(
+        "relocarr.transfer.transcode.hevc_nvenc_available", return_value=ProbeResult(ok=True)
+    ), patch("relocarr.transfer.transcode.probe_duration_seconds", return_value=10.0), patch(
+        "relocarr.transfer.transcode.measure_nonvideo_bytes", return_value=10
+    ), patch(
+        "relocarr.transfer.transcode.compute_bitrate_budget", return_value=budget
+    ), patch(
+        "relocarr.transfer.transcode.transcode_to_hevc", side_effect=fake_transcode
+    ), patch(
+        "relocarr.transfer.transcode.verify_transcode", return_value=TranscodeResult(ok=True)
+    ), patch("relocarr.jobs.recode.copier.rsync_copy", side_effect=fake_rsync_copy):
+        with session(db_path) as conn:
+            job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
+            process_recode_job(conn, job, safety_margin=0.85, staging_dir=staging_dir)
+
+    job = _get_recode_job(db_path, job_id)
+    assert job["status"] == "FAILED"
+    assert "could not transfer recode result back" in job["error"]
+    assert "destination unreachable" in job["error"]
+    assert source.read_bytes() == b"fake av1 data"  # untouched -- stage-up never completed
+    assert job["new_size_bytes"] is None
+    # staged local copies still get cleaned up even on a stage-up failure
+    assert list(staging_dir.iterdir()) == []
 
 
 def test_process_recode_job_falls_back_to_suffixed_name_when_source_already_mkv(db_path, tmp_path):
@@ -250,7 +377,7 @@ def test_process_recode_job_falls_back_to_suffixed_name_when_source_already_mkv(
     ):
         with session(db_path) as conn:
             job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
-            process_recode_job(conn, job, safety_margin=0.85, cq=30)
+            process_recode_job(conn, job, safety_margin=0.85, cq=30, staging_dir=tmp_path / "staging")
 
     job = _get_recode_job(db_path, job_id)
     assert job["status"] == "DONE"
@@ -285,7 +412,7 @@ def test_process_recode_job_fails_when_fallback_name_also_taken(db_path, tmp_pat
     ):
         with session(db_path) as conn:
             job = conn.execute("SELECT * FROM recode_jobs WHERE id = ?", (job_id,)).fetchone()
-            process_recode_job(conn, job, safety_margin=0.85, cq=30)
+            process_recode_job(conn, job, safety_margin=0.85, cq=30, staging_dir=tmp_path / "staging")
 
     job = _get_recode_job(db_path, job_id)
     assert job["status"] == "FAILED"

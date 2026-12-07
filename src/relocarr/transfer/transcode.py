@@ -63,7 +63,7 @@ class TranscodeResult:
 
 def parse_safety_margin(raw: str | None, *, default: float = SAFETY_MARGIN_DEFAULT) -> float:
     """Defensive parse of Settings -> General's safety-margin value, same
-    pattern as scheduler.py's own settings parsers (e.g. _bwlimit_mbps):
+    pattern as copier.py's own settings parser (parse_bwlimit_mbps):
     falls back to the module default rather than ever letting a bad/missing
     value reach compute_bitrate_budget, where an out-of-range value could
     produce a budget that violates the "output must not exceed source size"

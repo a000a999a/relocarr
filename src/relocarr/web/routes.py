@@ -706,6 +706,13 @@ JOB_STATES = (
     "DONE",
     "NEEDS_ATTENTION",
     "SKIPPED",
+    # GPU recode jobs' own (much simpler) state machine -- shown on the
+    # same /jobs page (see jobs_list) since GPU recode is conceptually its
+    # own actor alongside Radarr/Sonarr, not something either of them does.
+    # "DONE" above is shared between both; these three are recode-only.
+    "QUEUED",
+    "RUNNING",
+    "FAILED",
 )
 
 
@@ -747,11 +754,57 @@ def jobs_list(
         query += " ORDER BY jobs.updated_at DESC LIMIT 200"
         jobs = conn.execute(query, params).fetchall()
 
+        recode_query = "SELECT * FROM recode_jobs WHERE 1=1"
+        recode_params: list = []
+        if app_id_filter:
+            recode_query += " AND app_id = ?"
+            recode_params.append(app_id_filter)
+        if state:
+            recode_query += " AND status = ?"
+            recode_params.append(state)
+        if target:
+            recode_query += " AND (path LIKE ? OR new_path LIKE ?)"
+            recode_params.append(f"%{target}%")
+            recode_params.append(f"%{target}%")
+        if error_only:
+            recode_query += " AND error IS NOT NULL"
+        recode_query += " ORDER BY created_at DESC LIMIT 200"
+        recode_jobs = conn.execute(recode_query, recode_params).fetchall()
+
+    # Normalized to the same shape jobs.html already reads (app_name,
+    # state, target_path, size_bytes, error, id) so one template loop
+    # renders both -- GPU recode is conceptually its own actor alongside
+    # Radarr/Sonarr, not something either of them does, so it gets "GPU"
+    # in the App column rather than the app_id's actual owning app (see
+    # recode_jobs' app_id: that's "whose library", not "who did this").
+    combined_jobs = [dict(j, kept_original=None, savings_note=None) for j in jobs]
+    for r in recode_jobs:
+        savings_note = None
+        if r["new_size_bytes"]:
+            new_gb = r["new_size_bytes"] / (1024**3)
+            saved_pct = 100 - (r["new_size_bytes"] / r["original_size_bytes"] * 100)
+            savings_note = f"{new_gb:.2f} GB ({saved_pct:.1f}% saved)"
+        combined_jobs.append(
+            {
+                "id": r["id"],
+                "app_name": "GPU",
+                "state": r["status"],
+                "target_path": r["new_path"] or r["path"],
+                "kept_original": r["path"] if r["new_path"] and r["new_path"] != r["path"] else None,
+                "savings_note": savings_note,
+                "size_bytes": r["original_size_bytes"],
+                "error": r["error"],
+                "updated_at": r["finished_at"] or r["created_at"],
+            }
+        )
+    combined_jobs.sort(key=lambda d: d["updated_at"] or "", reverse=True)
+    combined_jobs = combined_jobs[:200]
+
     return templates.TemplateResponse(
         request,
         "jobs.html",
         {
-            "jobs": jobs,
+            "jobs": combined_jobs,
             "apps": apps,
             "job_states": JOB_STATES,
             "filter_app_id": app_id_filter,
@@ -945,10 +998,6 @@ def transfer_log(
         entries_query += " ORDER BY jobs.updated_at DESC LIMIT 500"
         entries = conn.execute(entries_query, entries_params).fetchall()
 
-        recode_jobs = conn.execute(
-            """SELECT * FROM recode_jobs ORDER BY created_at DESC LIMIT 50"""
-        ).fetchall()
-
     transcode_av1_enabled = bool(transcode_row and transcode_row["value"] == "true")
 
     movie_files = movie_library_cache.files
@@ -1030,7 +1079,6 @@ def transfer_log(
             "av1_only": av1_only,
             "av1_count": av1_count,
             "transcode_av1_enabled": transcode_av1_enabled,
-            "recode_jobs": recode_jobs,
             "filtered_movie_files": filtered_movie_files,
             "redownload_error": redownload_error,
             "redownload_result": redownload_result,
@@ -1411,7 +1459,7 @@ def log_recode_bulk(
     result_parts = []
     if queued:
         result_parts.append(
-            f"Queued {queued} file{'s' if queued != 1 else ''} for GPU recode -- see Recent recodes below."
+            f"Queued {queued} file{'s' if queued != 1 else ''} for GPU recode -- see the Queue page."
         )
     if skipped_not_eligible:
         result_parts.append(

@@ -15,7 +15,7 @@ See [PLAN.md](PLAN.md) for the full design and the rationale behind it.
 relocarr only moves, renames, and cleans up files that your own Radarr/Sonarr setup has already imported -- it contains no media, trackers, or sources of its own, and is meant for content you already have the rights to.
 
 
-**Status: v1.9.0 — stable, running real production traffic since v0.1.0.** Every core piece
+**Status: v1.10.0 — stable, running real production traffic since v0.1.0.** Every core piece
 (webhook receiver, job state machine, removal gate, download-client watcher, scheduler, Preflight
 page, Docker image) plus the Redownload, Queue, and Library-page tooling built since the initial
 release (PLAN.md §19) is implemented, tested, and has handled real imports end to end — see
@@ -115,8 +115,14 @@ to the untouched original** instead of replacing it -- so you can compare the tw
 deciding, then use "Review & delete duplicates" (same filename stem, different extension, so it's
 picked up as a pair) to remove whichever one you don't want. Either way, any failure -- no usable
 GPU encoder found, the encode itself failing, or a verification mismatch -- leaves the original
-file untouched and is reported as failed on the Library page's "Recent recodes" table, never
-silently dropped.
+file untouched and is reported as failed on the Queue page, never silently dropped.
+
+Jobs show up on the **Queue page** (`/jobs`) alongside Radarr/Sonarr's own pipeline, tagged `GPU`
+in the App column rather than the owning Radarr/Sonarr instance's name -- GPU recode is its own
+on-demand action, not something either `*arr` app does. Under the hood, the source is staged onto
+local disk first (reusing the same rsync/`bwlimit_mbps` throttle the import pipeline uses), encoded
+there, then staged back -- the GPU encode itself never reads or writes the NAS directly, so it
+can't tie up bandwidth a concurrent stream from the same NAS depends on.
 
 **Known constraints:** NVIDIA GPU with NVENC HEVC support only (no AMD/Intel/CPU-only encode);
 HEVC is the only supported target codec (any other codec is an eligible source); encoder settings

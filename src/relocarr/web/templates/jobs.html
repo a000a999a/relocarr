@@ -13,6 +13,13 @@
   for what each one does.
 </p>
 
+<p style="margin: 0 0 16px; color: var(--text-dim); font-size: 13px; max-width: 760px;">
+  GPU recode jobs (Library page) show up in this same table too, tagged <strong>GPU</strong> in the
+  App column -- a separate, much simpler <code>QUEUED</code> &rarr; <code>RUNNING</code> &rarr;
+  <code>DONE</code>/<code>FAILED</code> flow with no retry/abort actions, since GPU recode is its
+  own on-demand action rather than part of the Radarr/Sonarr import pipeline above.
+</p>
+
 <p style="margin: 0 0 20px; display: flex; gap: 10px; flex-wrap: wrap;">
   <a href="/jobs/cleanup-torrents" style="display: inline-block; padding: 8px 18px; border-radius: 3px; background: var(--btn-primary); color: white; text-decoration: none; font-size: 14px;">Find completed torrents still in Transmission</a>
   <a href="/jobs/cleanup-source" style="display: inline-block; padding: 8px 18px; border-radius: 3px; background: var(--btn-primary); color: white; text-decoration: none; font-size: 14px;">Find transferred movies on source</a>
@@ -49,7 +56,7 @@
   <tr>
     <td>{{ job.app_name }}</td>
     <td>
-      {% if job.state == 'NEEDS_ATTENTION' %}
+      {% if job.state == 'NEEDS_ATTENTION' or job.state == 'FAILED' %}
         <span class="badge" style="background: var(--btn-danger);">{{ job.state }}</span>
       {% elif job.state == 'DONE' %}
         <span class="badge">{{ job.state }}</span>
@@ -59,7 +66,15 @@
         <span class="badge" style="background: var(--btn-primary);">{{ job.state }}</span>
       {% endif %}
     </td>
-    <td style="font-size: 12px;">{{ job.target_path }}</td>
+    <td style="font-size: 12px;">
+      {{ job.target_path }}
+      {% if job.kept_original %}
+      <br><span style="color: var(--text-dim); font-size: 10px;">original kept: {{ job.kept_original }}</span>
+      {% endif %}
+      {% if job.savings_note %}
+      <br><span style="color: var(--text-dim); font-size: 10px;">{{ job.savings_note }}</span>
+      {% endif %}
+    </td>
     <td>{{ (job.size_bytes / (1024**3)) | round(2) }} GB</td>
     <td style="font-size: 12px; color: var(--btn-danger);">{{ job.error or "" }}</td>
     <td>

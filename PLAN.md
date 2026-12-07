@@ -1113,3 +1113,37 @@ Same day, after the user asked how to compare a recode's result against the orig
 trusting a new CQ value: non-AV1 output now lands as a new sibling `.mkv` file instead of replacing
 the original, reviewable via the existing /log/duplicates tool; AV1 keeps replacing in place, by
 the user's explicit choice; version bumped again 1.8.0 -> 1.9.0.
+
+First real production use (2026-12-07) surfaced that the feature, despite being fully built and
+tested against mocked encoder calls, had never actually reached a real GPU: `docker-compose.yml`
+requested no `nvidia` runtime or device at all, so every real job failed immediately. Fixed
+(`NVIDIA_VISIBLE_DEVICES`/device reservation added), which then surfaced two further real-GPU-only
+bugs no mock could catch: the availability probe's 64x64 test frame is below HEVC NVENC's minimum
+encode size on this hardware (fixed, bumped to 160x120), and a blanket `-map 0` tried to carry an
+older .mp4's extra non-av/sub "data" stream (tx3g timed text) into Matroska, which flatly refuses
+it -- fixed by mapping video/audio/subtitle streams explicitly instead. Separately, the "Recent
+recodes" table's App column showed Radarr/Sonarr's name even though neither ever touches a recode
+job -- `app_id` there only ever meant "whose library," not "who did this" -- changed to show `GPU`
+instead, the user's own framing of GPU recode as its own actor alongside Radarr/Sonarr rather than
+something either of them does.
+
+That same framing motivated two bigger changes the same day. First: recode had no equivalent to
+the transfer pipeline's own rsync/bwlimit throttle, so a direct in-place encode read and wrote the
+same RAM-constrained SMB NAS at full GPU speed for the whole encode -- the exact unthrottled
+sustained-write pattern `bwlimit_mbps` exists to prevent, and a real contention risk against
+whatever's streaming from the same NAS at the time. `process_recode_job` now stages the source
+onto local disk first (reusing `copier.rsync_copy`, same `bwlimit_mbps` setting as the import
+pipeline), encodes entirely against local disk, then stages the result back -- bounding the NAS's
+exposure to two short, throttled transfers instead of the encode's full duration (`parse_bwlimit_
+mbps` moved from scheduler.py to copier.py, now shared by both). Second: GPU recode jobs now show
+up directly on the Queue page (`/jobs`) alongside Radarr/Sonarr's own pipeline, normalized into the
+same table (tagged `GPU` in the App column, a `FAILED` badge styled like `NEEDS_ATTENTION`, a
+kept-original/savings note under Target) rather than a separate table on `/log` -- the GPU/Radarr/
+Sonarr-are-all-just-actors framing applied to reporting as well as execution. The old "Recent
+recodes" table on `/log` was removed as redundant.
+
+Modules: `transfer/copier.py` (`parse_bwlimit_mbps`, now public), `transfer/transcode.py` (probe
+frame size, explicit stream mapping), `jobs/recode.py` (stage-down/encode/stage-up), `jobs/
+scheduler.py` (reuses the shared parser), `web/routes.py` (`/jobs` merges and normalizes both job
+types), `web/templates/jobs.html` (shared rendering), `docker-compose.yml` (GPU device reservation).
+Version bumped again 1.9.0 -> 1.10.0. 425 passing.

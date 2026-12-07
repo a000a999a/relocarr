@@ -6,16 +6,18 @@ import sqlite3
 from pathlib import Path
 
 from ..db import session
-from ..transfer import transcode
+from ..transfer import copier, transcode
 
 logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = 5.0
 
-# Last-resort circuit breaker only -- a legitimate encode is minutes, not
-# hours (confirmed live, 2026-12-06: ~11x realtime on a V100). This exists
-# purely so a job stuck behind a wedged/dropped NAS mount (the same class
-# of failure this project's mount-watchdog and library.py's own
+# Last-resort circuit breaker only -- a legitimate job is minutes, not
+# hours, even counting the two bwlimit-throttled stage-down/stage-up
+# transfers either side of the encode itself (confirmed live, 2026-12-06:
+# the GPU encode alone runs ~11x realtime on a V100). This exists purely
+# so a job stuck behind a wedged/dropped NAS mount (the same class of
+# failure this project's mount-watchdog and library.py's own
 # SCAN_TIMEOUT_SECONDS already exist for) can't block every other queued
 # file forever. Python can't actually cancel a blocked syscall -- same
 # documented limitation as library.py's scan timeout -- so this only stops
@@ -69,7 +71,9 @@ def process_recode_job(
     job: sqlite3.Row,
     *,
     safety_margin: float,
+    staging_dir: Path,
     cq: int = transcode.DEFAULT_CQ,
+    bwlimit_mbps: int | None = None,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
 ) -> None:
@@ -99,6 +103,20 @@ def process_recode_job(
     left completely untouched either way, success or failure, and the pair
     shows up together on /log/duplicates for manual review/cleanup once
     satisfied with the result (see _final_destination_for_kept_output).
+
+    Stages the source onto local disk (`staging_dir`) and encodes there,
+    rather than reading/writing `source`'s NAS mount directly -- confirmed
+    live, 2026-12-07: with no equivalent to the transfer pipeline's own
+    rsync/bwlimit protection, a direct in-place encode reads and writes
+    that same RAM-constrained SMB destination at full GPU/NAS speed for
+    the whole encode, the exact unthrottled sustained-write pattern
+    copier.py's `_DEFAULT_BWLIMIT_MBPS` was built to prevent elsewhere --
+    and ties up NAS bandwidth for however long the encode takes, risking
+    playback contention on whatever's streaming from the same NAS at the
+    time. Reusing rsync_copy (same bwlimit_mbps as the import pipeline,
+    Settings -> General) for both the stage-down and the stage-up bounds
+    the NAS's exposure to two short, throttled transfers instead, with the
+    GPU encode itself running entirely against local disk in between.
     """
     conn.execute("UPDATE recode_jobs SET status = 'RUNNING' WHERE id = ?", (job["id"],))
     conn.commit()
@@ -121,57 +139,72 @@ def process_recode_job(
         _finish(conn, job["id"], "FAILED", error=f"no usable NVENC encoder: {probe.error}")
         return
 
-    duration = transcode.probe_duration_seconds(source, ffprobe_bin=ffprobe_bin)
-    if duration is None:
-        _finish(conn, job["id"], "FAILED", error="could not read duration")
-        return
-
-    temp_dest = source.with_name(f".{source.name}.recoding.mkv")
-    if codec == "av1":
-        nonvideo_bytes = transcode.measure_nonvideo_bytes(source, ffmpeg_bin=ffmpeg_bin)
-        if nonvideo_bytes is None:
-            _finish(conn, job["id"], "FAILED", error="could not measure non-video stream size")
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    local_source = staging_dir / f"{job['id']}{source.suffix}"
+    local_output = staging_dir / f"{job['id']}.recoded.mkv"
+    try:
+        stage_down = copier.rsync_copy(source, local_source, bwlimit_mbps=bwlimit_mbps)
+        if not stage_down.ok:
+            _finish(conn, job["id"], "FAILED", error=f"could not stage source locally: {stage_down.error}")
             return
-        budget = transcode.compute_bitrate_budget(
-            total_size_bytes=source.stat().st_size,
-            nonvideo_bytes=nonvideo_bytes,
-            duration_seconds=duration,
-            safety_margin=safety_margin,
-        )
-        result = transcode.transcode_to_hevc(source, temp_dest, budget, ffmpeg_bin=ffmpeg_bin)
-    else:
-        maxrate_bps = transcode.compute_cq_maxrate_bps(
-            total_size_bytes=source.stat().st_size, duration_seconds=duration
-        )
-        result = transcode.transcode_to_hevc(
-            source, temp_dest, cq=cq, maxrate_bps=maxrate_bps, ffmpeg_bin=ffmpeg_bin
-        )
-    if not result.ok:
-        temp_dest.unlink(missing_ok=True)
-        _finish(conn, job["id"], "FAILED", error=result.error)
-        return
 
-    check = transcode.verify_transcode(source, temp_dest, ffprobe_bin=ffprobe_bin)
-    if not check.ok:
-        temp_dest.unlink(missing_ok=True)
-        _finish(conn, job["id"], "FAILED", error=check.error)
-        return
-
-    new_size = temp_dest.stat().st_size
-    if codec == "av1":
-        final_dest = source
-    else:
-        final_dest = _final_destination_for_kept_output(source)
-        if final_dest is None:
-            temp_dest.unlink(missing_ok=True)
-            _finish(conn, job["id"], "FAILED", error="a same-named recode output already exists")
+        duration = transcode.probe_duration_seconds(local_source, ffprobe_bin=ffprobe_bin)
+        if duration is None:
+            _finish(conn, job["id"], "FAILED", error="could not read duration")
             return
-    temp_dest.replace(final_dest)
-    _finish(conn, job["id"], "DONE", new_size_bytes=new_size, new_path=str(final_dest))
-    logger.info(
-        "GPU recode OK for %s -> %s: %d -> %d bytes (saved %d)",
-        source, final_dest, job["original_size_bytes"], new_size, job["original_size_bytes"] - new_size,
-    )
+
+        if codec == "av1":
+            nonvideo_bytes = transcode.measure_nonvideo_bytes(local_source, ffmpeg_bin=ffmpeg_bin)
+            if nonvideo_bytes is None:
+                _finish(conn, job["id"], "FAILED", error="could not measure non-video stream size")
+                return
+            budget = transcode.compute_bitrate_budget(
+                total_size_bytes=local_source.stat().st_size,
+                nonvideo_bytes=nonvideo_bytes,
+                duration_seconds=duration,
+                safety_margin=safety_margin,
+            )
+            result = transcode.transcode_to_hevc(local_source, local_output, budget, ffmpeg_bin=ffmpeg_bin)
+        else:
+            maxrate_bps = transcode.compute_cq_maxrate_bps(
+                total_size_bytes=local_source.stat().st_size, duration_seconds=duration
+            )
+            result = transcode.transcode_to_hevc(
+                local_source, local_output, cq=cq, maxrate_bps=maxrate_bps, ffmpeg_bin=ffmpeg_bin
+            )
+        if not result.ok:
+            _finish(conn, job["id"], "FAILED", error=result.error)
+            return
+
+        check = transcode.verify_transcode(local_source, local_output, ffprobe_bin=ffprobe_bin)
+        if not check.ok:
+            _finish(conn, job["id"], "FAILED", error=check.error)
+            return
+
+        new_size = local_output.stat().st_size
+        if codec == "av1":
+            final_dest = source
+        else:
+            final_dest = _final_destination_for_kept_output(source)
+            if final_dest is None:
+                _finish(conn, job["id"], "FAILED", error="a same-named recode output already exists")
+                return
+
+        stage_up = copier.rsync_copy(local_output, final_dest, bwlimit_mbps=bwlimit_mbps)
+        if not stage_up.ok:
+            _finish(
+                conn, job["id"], "FAILED", error=f"could not transfer recode result back: {stage_up.error}"
+            )
+            return
+
+        _finish(conn, job["id"], "DONE", new_size_bytes=new_size, new_path=str(final_dest))
+        logger.info(
+            "GPU recode OK for %s -> %s: %d -> %d bytes (saved %d)",
+            source, final_dest, job["original_size_bytes"], new_size, job["original_size_bytes"] - new_size,
+        )
+    finally:
+        local_source.unlink(missing_ok=True)
+        local_output.unlink(missing_ok=True)
 
 
 def _process_one_queued_job(db_path: Path) -> None:
@@ -196,7 +229,15 @@ def _process_one_queued_job(db_path: Path) -> None:
             return
         safety_margin = transcode.parse_safety_margin(settings_rows.get("transcode_safety_margin"))
         cq = transcode.parse_cq(settings_rows.get("recode_cq"))
-        process_recode_job(conn, job, safety_margin=safety_margin, cq=cq)
+        bwlimit_mbps = copier.parse_bwlimit_mbps(settings_rows.get("bwlimit_mbps"))
+        process_recode_job(
+            conn,
+            job,
+            safety_margin=safety_margin,
+            cq=cq,
+            staging_dir=db_path.parent / "recode-staging",
+            bwlimit_mbps=bwlimit_mbps,
+        )
 
 
 async def run_recode_queue_forever(db_path: Path, stop_event: asyncio.Event) -> None:

@@ -9,8 +9,8 @@
   and the date it landed, and trigger a Redownload to replace an oversized file with a smaller one
   at the same quality -- or, if enabled (Settings &rarr; General), a GPU recode to shrink a file
   using a less efficient codec in place instead, without re-downloading anything. The "Recent transfers" table
-  at the bottom is a history of finished transfers (success, failed, or skipped); "Recent recodes"
-  below that is the same for GPU recode jobs -- for work still in progress, see the Queue page.
+  at the bottom is a history of finished transfers (success, failed, or skipped); GPU recode jobs --
+  queued, running, or finished -- show up on the Queue page instead, alongside Radarr/Sonarr.
 </p>
 
 <p style="margin: 0 0 16px;">
@@ -127,7 +127,7 @@
   in place once the result is verified smaller, same duration, and really HEVC; any other source is
   written to a new .mkv file next to the untouched original instead, so you can compare them
   yourself before deciding -- find the pair on "Review &amp; delete duplicates" above once you're
-  ready to remove the one you don't want. See "Recent recodes" below for progress and results.
+  ready to remove the one you don't want. See the Queue page for progress and results.
   {% endif %}
   Rows with an unparseable filename have no Redownload option, but can still be checked for Recode.
 </p>
@@ -239,41 +239,4 @@
 <div class="card empty-state">{% if filter_log_app_id or filter_log_state or filter_log_error_only %}No transfers match these filters.{% else %}No completed transfers yet.{% endif %}</div>
 {% endif %}
 
-{% if transcode_av1_enabled %}
-<h1 style="font-size: 16px; margin: 24px 0 12px;">Recent recodes (GPU)</h1>
-{% if recode_jobs %}
-<table>
-  <tr><th>Time</th><th>Via</th><th>File</th><th>Status</th><th>Original</th><th>New</th><th>Saved</th><th>Error</th></tr>
-  {% for r in recode_jobs %}
-  <tr>
-    <td style="font-size: 12px; white-space: nowrap;">{{ r.created_at[:19].replace("T", " ") }}</td>
-    <td>GPU</td>
-    <td style="font-size: 12px;">
-      {{ (r.new_path or r.path).split("/")[-1] }}
-      {% if r.new_path and r.new_path != r.path %}
-      <br><span style="color: var(--text-dim); font-size: 10px;">original kept: {{ r.path.split("/")[-1] }}</span>
-      {% endif %}
-    </td>
-    <td>
-      {% if r.status == 'DONE' %}
-        <span class="badge" style="background: #2e7d32;">Done</span>
-      {% elif r.status == 'FAILED' %}
-        <span class="badge" style="background: var(--btn-danger);">Failed</span>
-      {% elif r.status == 'RUNNING' %}
-        <span class="badge" style="background: var(--accent);">Running</span>
-      {% else %}
-        <span class="badge" style="background: var(--text-dim);">Queued</span>
-      {% endif %}
-    </td>
-    <td>{{ (r.original_size_bytes / (1024**3)) | round(2) }} GB</td>
-    <td>{% if r.new_size_bytes %}{{ (r.new_size_bytes / (1024**3)) | round(2) }} GB{% else %}&mdash;{% endif %}</td>
-    <td>{% if r.new_size_bytes %}{{ (100 - (r.new_size_bytes / r.original_size_bytes * 100)) | round(1) }}%{% else %}&mdash;{% endif %}</td>
-    <td style="font-size: 12px; color: var(--btn-danger);">{{ r.error or "" }}</td>
-  </tr>
-  {% endfor %}
-</table>
-{% else %}
-<div class="card empty-state">No GPU recode jobs yet -- check the AV1-coded files filter above, or the size filters, to queue some.</div>
-{% endif %}
-{% endif %}
 {% endblock %}
