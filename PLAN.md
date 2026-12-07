@@ -1036,9 +1036,31 @@ Settings → General field, "Recode quality" (`recode_cq`, default 28, parsed de
 (`compute_cq_maxrate_bps`, ratio 0.9) rides along as a secondary safety net, not the real sizing
 lever — it just stops a pathological high-complexity encode from burning GPU time heading toward a
 result `verify_transcode` would reject anyway. `jobs/recode.py`'s `process_recode_job` picks the
-sizing strategy by probing the source codec first (`get_video_codec`); the output side of the
-pipeline — encode, then the hard duration/codec/size verification gate — is unchanged and applies
-identically regardless of which sizing mode produced the file.
+sizing strategy by probing the source codec first (`get_video_codec`); the encode and hard
+duration/codec/size verification gate are unchanged and apply identically regardless of which
+sizing mode produced the file.
+
+**What happens to the original also now depends on the source codec (2026-12-07, same day,
+confirmed live after the user asked how to compare old vs. new before trusting a CQ value).** An
+AV1 source still replaces the original in place once verified, exactly as this feature's very
+first version always did. A non-AV1 (CQ-mode) source instead gets its output written to a *new*
+sibling `.mkv` file (`_final_destination_for_kept_output`), leaving the original completely
+untouched either way, success or failure — CQ mode's quality target is a human judgment call in a
+way AV1's bitrate-budget math wasn't treated as, so the user explicitly wanted a chance to compare
+before committing, rather than trusting the automatic duration/codec/size verification alone (that
+verification checks correctness, not perceived visual quality, which it has no way to judge).
+Naming keeps the source's exact stem so `library.py`'s `parse_title_year` still groups the pair as
+reviewable duplicates on `/log/duplicates` — already-existing functionality, no changes needed
+there. The one edge case this can't cleanly solve: a source that's already `.mkv` would collide
+with itself under "same stem, `.mkv` extension," so that case falls back to an explicitly-suffixed
+sibling name (`"{stem} (GPU recode).mkv"`) instead, at the disclosed cost of not auto-grouping on
+`/log/duplicates` (its differently-shaped stem no longer parses to the same (title, year) — no
+filename is both distinct and `parse_title_year`-compatible in this one case). If even that
+fallback name is taken, the job fails outright rather than overwriting anything unrelated. New
+`recode_jobs.new_path` column (nullable, `_ensure_column`-migrated) records where the output
+actually landed — equal to `path` for the AV1/replaced case, the new sibling name otherwise; the
+Library page's "Recent recodes" table shows it as the primary filename with a small "original
+kept: ..." note whenever it differs from `path`.
 
 Known constraints (by design, not oversights — candidates for a future roadmap item if demand
 shows up):
@@ -1087,3 +1109,7 @@ AV1-only, per the user's explicit call — a generic "not HEVC" filter was noisi
 free size filters for finding a non-AV1 candidate, and this filter's actual job is finding the
 AV1-specific playback-decode gap, not general discovery; version bumped again 1.7.0 -> 1.8.0. 418
 passing (same count — this pass renamed tests back and added one for probe ordering, net zero).
+Same day, after the user asked how to compare a recode's result against the original before
+trusting a new CQ value: non-AV1 output now lands as a new sibling `.mkv` file instead of replacing
+the original, reviewable via the existing /log/duplicates tool; AV1 keeps replacing in place, by
+the user's explicit choice; version bumped again 1.8.0 -> 1.9.0.

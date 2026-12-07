@@ -102,6 +102,11 @@ CREATE TABLE IF NOT EXISTS recode_jobs (
     path                TEXT NOT NULL,
     original_size_bytes INTEGER NOT NULL,
     new_size_bytes      INTEGER,
+    -- Where the recoded file actually ended up. AV1 sources are replaced
+    -- in place (new_path == path); any other source is written to a new
+    -- sibling .mkv file instead, with `path`'s original file left
+    -- completely untouched -- see jobs/recode.py's process_recode_job.
+    new_path            TEXT,
     status              TEXT NOT NULL DEFAULT 'QUEUED' CHECK (status IN ('QUEUED', 'RUNNING', 'DONE', 'FAILED')),
     error               TEXT,
     created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -175,6 +180,7 @@ def init_db(db_path: Path) -> None:
     try:
         conn.executescript(SCHEMA)
         _ensure_column(conn, "apps", "min_redownload_reduction_pct", "min_redownload_reduction_pct INTEGER")
+        _ensure_column(conn, "recode_jobs", "new_path", "new_path TEXT")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",

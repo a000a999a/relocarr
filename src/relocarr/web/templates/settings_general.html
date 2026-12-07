@@ -35,7 +35,11 @@
     to recode yourself, the same way Redownload works there. The AV1 filter is a shortcut for
     finding files an AV1-only playback device can't decode; the Recode action itself isn't limited
     to AV1 sources -- check any file from the regular size filters too (e.g. an old H.264 rip) and
-    it's recoded the same way, just sized with a quality target (below) instead of a bitrate budget.
+    it's recoded the same way, just sized with a quality target (below) instead of a bitrate
+    budget. An AV1 source replaces the original file in place once verified; any other source is
+    written to a new .mkv file next to the untouched original instead, so you can compare them
+    before deciding -- the pair shows up together on "Review &amp; delete duplicates" once you're
+    ready to remove the one you don't want.
     Known constraint, not a bug: requires an NVIDIA GPU with NVENC HEVC encode support and a working
     <code>nvidia-container-toolkit</code> passthrough into this container -- AMD/Intel GPU encode
     and CPU-only encode are not supported in this version. See the README's "GPU recode: known

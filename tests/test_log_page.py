@@ -1063,6 +1063,23 @@ def test_log_recent_recodes_table_shows_queued_and_done_jobs(client, tmp_path):
     assert "50.0%" in resp.text  # b.mkv saved half its size
 
 
+def test_log_recent_recodes_table_shows_kept_original_note_for_non_av1_jobs(client, tmp_path):
+    _enable_transcode_av1()
+    app_id = _insert_app("radarr", str(tmp_path))
+    with session(app_settings.db_path) as conn:
+        conn.execute(
+            """INSERT INTO recode_jobs
+               (app_id, path, original_size_bytes, new_size_bytes, new_path, status)
+               VALUES (?, '/t/movie.mp4', 2000, 1000, '/t/movie.mkv', 'DONE')""",
+            (app_id,),
+        )
+
+    resp = client.get("/log")
+    assert resp.status_code == 200
+    assert "movie.mkv" in resp.text  # the new file is the primary name shown
+    assert "original kept: movie.mp4" in resp.text
+
+
 def test_duplicates_page_shows_plex_quality_when_configured(client):
     app_id = _insert_app("radarr", "/t")
     # Plex reports its own, completely different path for the same file

@@ -31,13 +31,37 @@ def _finish(
     *,
     error: str | None = None,
     new_size_bytes: int | None = None,
+    new_path: str | None = None,
 ) -> None:
     conn.execute(
-        """UPDATE recode_jobs SET status = ?, error = ?, new_size_bytes = ?,
+        """UPDATE recode_jobs SET status = ?, error = ?, new_size_bytes = ?, new_path = ?,
            finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?""",
-        (status, error, new_size_bytes, job_id),
+        (status, error, new_size_bytes, new_path, job_id),
     )
     conn.commit()
+
+
+def _final_destination_for_kept_output(source: Path) -> Path | None:
+    """Where a non-AV1 (CQ-mode) recode's output lands when the original is
+    kept untouched instead of being replaced -- same stem as the source
+    (so library.py's parse_title_year still groups it with the original as
+    a reviewable duplicate on /log/duplicates), just a `.mkv` extension.
+
+    A source that's already `.mkv` would collide with itself under that
+    scheme, so it falls back to an explicitly-marked sibling name instead
+    -- at the cost of not auto-grouping with the original on /log/
+    duplicates (its differently-shaped stem no longer parses to the same
+    (title, year)), since there's no filename that's both distinct and
+    still matches parse_title_year's pattern. Returns None if even that
+    fallback name is already taken (caller should fail the job rather than
+    silently overwriting something unrelated).
+    """
+    candidate = source.with_suffix(".mkv")
+    if candidate == source or candidate.exists():
+        candidate = source.with_name(f"{source.stem} (GPU recode).mkv")
+        if candidate.exists():
+            return None
+    return candidate
 
 
 def process_recode_job(
@@ -51,23 +75,30 @@ def process_recode_job(
 ) -> None:
     """Runs one user-selected library file (Library page "Recode checked
     files below (GPU)") through the GPU transcode pipeline in
-    transfer/transcode.py, replacing it in place on success.
+    transfer/transcode.py.
 
     Unlike the old automatic on-import version this replaces, a failure
     here is recorded as FAILED, not silently passed through -- the file
     was deliberately picked by a human expecting a real outcome, not an
-    import the pipeline must never block. The underlying safety gate is
-    identical either way: the original is only ever replaced after
-    verify_transcode passes (duration match, output codec is hevc, output
-    not larger than the source) -- "zero data loss" still outranks
-    "smaller file" every time, it's just reported instead of hidden.
+    import the pipeline must never block. verify_transcode (duration
+    match, output codec is hevc, output not larger than the source) is the
+    one gate deciding pass/fail either way -- "zero data loss" still
+    outranks "smaller file" every time, it's just reported instead of
+    hidden.
 
-    Sizing strategy depends on the source codec: AV1 keeps the
-    nonvideo-byte-footprint bitrate budget (tuned around AV1's specific
-    audio/subtitle footprint quirk -- see compute_bitrate_budget); any
-    other non-HEVC codec uses CQ mode instead, since that budget math
-    doesn't generalize. Either way, verify_transcode is the one gate that
-    actually decides pass/fail.
+    Sizing strategy AND what happens to the original both depend on the
+    source codec -- confirmed as the wanted behavior live, 2026-12-07: AV1
+    keeps the nonvideo-byte-footprint bitrate budget (tuned around AV1's
+    specific audio/subtitle footprint quirk -- see compute_bitrate_budget)
+    and replaces the original in place on success, same as this feature's
+    very first version. Any other non-HEVC codec uses CQ mode instead
+    (that budget math doesn't generalize), and -- since CQ mode's quality
+    target is a judgment call a human may want to sanity-check against the
+    original before committing to it -- writes its output to a *new* `.mkv`
+    file next to the source rather than replacing it; the original is
+    left completely untouched either way, success or failure, and the pair
+    shows up together on /log/duplicates for manual review/cleanup once
+    satisfied with the result (see _final_destination_for_kept_output).
     """
     conn.execute("UPDATE recode_jobs SET status = 'RUNNING' WHERE id = ?", (job["id"],))
     conn.commit()
@@ -127,11 +158,19 @@ def process_recode_job(
         return
 
     new_size = temp_dest.stat().st_size
-    temp_dest.replace(source)
-    _finish(conn, job["id"], "DONE", new_size_bytes=new_size)
+    if codec == "av1":
+        final_dest = source
+    else:
+        final_dest = _final_destination_for_kept_output(source)
+        if final_dest is None:
+            temp_dest.unlink(missing_ok=True)
+            _finish(conn, job["id"], "FAILED", error="a same-named recode output already exists")
+            return
+    temp_dest.replace(final_dest)
+    _finish(conn, job["id"], "DONE", new_size_bytes=new_size, new_path=str(final_dest))
     logger.info(
-        "GPU recode OK for %s: %d -> %d bytes (saved %d)",
-        source, job["original_size_bytes"], new_size, job["original_size_bytes"] - new_size,
+        "GPU recode OK for %s -> %s: %d -> %d bytes (saved %d)",
+        source, final_dest, job["original_size_bytes"], new_size, job["original_size_bytes"] - new_size,
     )
 
 

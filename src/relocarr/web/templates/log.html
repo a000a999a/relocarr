@@ -122,9 +122,12 @@
   Settings &rarr; Quality &rarr; Quality Definitions in Radarr for the size caps a profile's qualities carry.
   Once a smaller file lands, any old larger file sharing the same title/year gets removed automatically.
   {% if transcode_av1_enabled %}
-  "Recode checked files below (GPU)" queues each checked file for an in-place NVIDIA NVENC re-encode to HEVC
-  instead -- skips anything that's already HEVC or unreadable, and never replaces the original unless the result
-  is verified smaller, same duration, and really HEVC; see "Recent recodes" below for progress and results.
+  "Recode checked files below (GPU)" queues each checked file for an NVIDIA NVENC re-encode to HEVC
+  instead -- skips anything that's already HEVC or unreadable. An AV1 source replaces the original
+  in place once the result is verified smaller, same duration, and really HEVC; any other source is
+  written to a new .mkv file next to the untouched original instead, so you can compare them
+  yourself before deciding -- find the pair on "Review &amp; delete duplicates" above once you're
+  ready to remove the one you don't want. See "Recent recodes" below for progress and results.
   {% endif %}
   Rows with an unparseable filename have no Redownload option, but can still be checked for Recode.
 </p>
@@ -245,7 +248,12 @@
   <tr>
     <td style="font-size: 12px; white-space: nowrap;">{{ r.created_at[:19].replace("T", " ") }}</td>
     <td>{{ r.app_name }}</td>
-    <td style="font-size: 12px;">{{ r.path.split("/")[-1] }}</td>
+    <td style="font-size: 12px;">
+      {{ (r.new_path or r.path).split("/")[-1] }}
+      {% if r.new_path and r.new_path != r.path %}
+      <br><span style="color: var(--text-dim); font-size: 10px;">original kept: {{ r.path.split("/")[-1] }}</span>
+      {% endif %}
+    </td>
     <td>
       {% if r.status == 'DONE' %}
         <span class="badge" style="background: #2e7d32;">Done</span>
