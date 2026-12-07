@@ -225,9 +225,19 @@ def _annotate_recode_eligibility(
     left over this cycle just keeps whatever was last known (or no
     `recode_eligible` key at all, for a genuinely never-probed file) and
     catches up next cycle.
+
+    New-probe candidates are spent largest-file-first (`size_bytes` is
+    already known for free from scan_movie_files's own stat() calls, no
+    extra cost to sort by it) -- a cold cache against a large library would
+    otherwise burn its capped probe budget in whatever arbitrary order the
+    directory walk produced, which could spend several cycles confirming
+    eligibility on small files barely worth recoding before ever reaching
+    the large ones recoding is actually for. Doesn't reorder `files` itself,
+    only the order new probes are spent in -- callers still see the
+    original scan order.
     """
     probed = 0
-    for f in files:
+    for f in sorted(files, key=lambda f: f["size_bytes"], reverse=True):
         path = f["path"]
         cached = recode_cache.get(path)
         if cached is not None and cached[0] == f["mtime"] and cached[1] == f["size_bytes"]:

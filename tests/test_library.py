@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -264,6 +265,26 @@ def test_annotate_recode_eligibility_caps_probes_per_scan(monkeypatch):
     mock_is_eligible.assert_called_once()  # only the first new file this cycle
     assert files[0]["recode_eligible"] is True
     assert "recode_eligible" not in files[1]  # left for a later cycle to catch up
+
+
+def test_annotate_recode_eligibility_probes_largest_files_first(monkeypatch):
+    # size_bytes is already free (from scan_movie_files's own stat() calls)
+    # -- a cold cache should spend its capped probe budget on the files
+    # recoding actually matters for, not whatever order the directory walk
+    # happened to produce.
+    monkeypatch.setattr("relocarr.library.MAX_RECODE_PROBES_PER_SCAN", 1)
+    files = [
+        {"path": "/t/small.mkv", "mtime": 1.0, "size_bytes": 100},
+        {"path": "/t/large.mkv", "mtime": 1.0, "size_bytes": 999_999},
+    ]
+    recode_cache: dict = {}
+    with patch("relocarr.library.is_recode_eligible", return_value=True) as mock_is_eligible:
+        _annotate_recode_eligibility(files, recode_cache)
+    mock_is_eligible.assert_called_once_with(Path("/t/large.mkv"))
+    # list order itself is untouched -- only probe order changed.
+    assert files[0]["path"] == "/t/small.mkv"
+    assert "recode_eligible" not in files[0]
+    assert files[1]["recode_eligible"] is True
 
 
 def _file(name, size_gb, app_id=1):
