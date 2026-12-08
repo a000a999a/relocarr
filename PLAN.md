@@ -1147,3 +1147,26 @@ frame size, explicit stream mapping), `jobs/recode.py` (stage-down/encode/stage-
 scheduler.py` (reuses the shared parser), `web/routes.py` (`/jobs` merges and normalizes both job
 types), `web/templates/jobs.html` (shared rendering), `docker-compose.yml` (GPU device reservation).
 Version bumped again 1.9.0 -> 1.10.0. 425 passing.
+
+**GPU made opt-in infrastructure, not baked into every install (2026-12-08), fixing a regression
+from the device-reservation fix above.** That fix added `deploy.resources.reservations.devices`
+(driver: nvidia) and the `NVIDIA_VISIBLE_DEVICES`/`NVIDIA_DRIVER_CAPABILITIES` env vars directly
+to the base `docker-compose.yml`, unconditionally -- verified it worked *with* a GPU present, but
+never checked it still worked *without* one. It doesn't: Compose evaluates a `driver: nvidia`
+device reservation at container start regardless of whether anything in the app actually uses it,
+so any host with no NVIDIA Container Toolkit registered would fail `docker compose up`/
+`./install.sh` outright, even for someone who never touches GPU recode (off by default in
+Settings either way). Caught by the user asking directly whether GPU should really be mandatory.
+
+Fixed by moving the GPU block out of `docker-compose.yml` entirely, into the same
+`docker-compose.override.yml` Compose already picks up automatically for the (also optional) *arr
+network join -- `install.sh` now asks a new question ("Pass an NVIDIA GPU through to this
+container?", persisted as `ENABLE_GPU` in `.env`) and only writes the GPU block into the override
+file if the answer is yes, combining it with the network block in the same file when both apply
+(two independent optional pieces of the one `relocarr` service, not two competing override files).
+Added a `docker info | grep -i nvidia` sanity check, same spirit as the existing network-exists
+check, so a yes answer without the Container Toolkit actually installed fails fast with a clear
+message instead of an opaque Compose error. `ENABLE_GPU` added to `.env.example`. A host with no
+GPU at all now needs zero special configuration -- GPU passthrough and the recode feature flag are
+two independent opt-ins, neither implying the other, matching how the feature was always described
+in the README even though the infrastructure hadn't actually matched that description until now.

@@ -74,6 +74,16 @@ else
   docker network ls --format '  {{.Name}}' | grep -vE '^  (bridge|host|none)$' || echo "  (none found)"
   read -rp "Network name to join [blank = skip, reach *arr apps by host IP instead]: " ARR_NETWORK_NAME
 
+  echo
+  echo "GPU recode (Settings -> General's 'Enable GPU recode') needs an NVIDIA GPU with"
+  echo "the NVIDIA Container Toolkit installed on this Docker host -- everything else in"
+  echo "relocarr works fine without a GPU at all. Only say yes if you have both."
+  read -rp "Pass an NVIDIA GPU through to this container? [y/N]: " ENABLE_GPU_IN
+  case "$ENABLE_GPU_IN" in
+    [Yy]*) ENABLE_GPU=true ;;
+    *) ENABLE_GPU=false ;;
+  esac
+
   read -rp "PUID [default: $(id -u)]: " PUID_IN
   PUID="${PUID_IN:-$(id -u)}"
   read -rp "PGID [default: $(id -g)]: " PGID_IN
@@ -86,6 +96,7 @@ else
 DOWNLOADS_PATH=$DOWNLOADS_PATH
 MEDIA_PATH=$MEDIA_PATH
 ARR_NETWORK_NAME=$ARR_NETWORK_NAME
+ENABLE_GPU=$ENABLE_GPU
 PUID=$PUID
 PGID=$PGID
 RELOCARR_PORT=$RELOCARR_PORT
@@ -102,17 +113,47 @@ if [ -n "${ARR_NETWORK_NAME:-}" ]; then
     echo "Start your *arr stack first, or re-run with --reconfigure to pick a different network."
     exit 1
   fi
-  cat > docker-compose.override.yml <<EOF
-services:
-  relocarr:
-    networks:
-      - arr-net
+fi
 
-networks:
-  arr-net:
-    external: true
-    name: ${ARR_NETWORK_NAME}
-EOF
+if [ "${ENABLE_GPU:-false}" = true ] && ! docker info 2>/dev/null | grep -qi nvidia; then
+  echo "Warning: Docker doesn't report an nvidia runtime on this host -- 'docker compose up' will"
+  echo "likely fail. Install the NVIDIA Container Toolkit first, or re-run with --reconfigure and"
+  echo "say no to GPU passthrough."
+  exit 1
+fi
+
+# Both the *arr network join and GPU passthrough are optional, per-host infrastructure --
+# written into the one override file Compose picks up automatically, rather than baked into
+# docker-compose.yml itself. A host with no NVIDIA GPU/Container Toolkit must still be able to
+# run relocarr for everything except GPU recode (off by default in Settings either way).
+if [ -n "${ARR_NETWORK_NAME:-}" ] || [ "${ENABLE_GPU:-false}" = true ]; then
+  {
+    echo "services:"
+    echo "  relocarr:"
+    if [ -n "${ARR_NETWORK_NAME:-}" ]; then
+      echo "    networks:"
+      echo "      - arr-net"
+    fi
+    if [ "${ENABLE_GPU:-false}" = true ]; then
+      echo "    environment:"
+      echo "      - NVIDIA_VISIBLE_DEVICES=all"
+      echo "      - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility"
+      echo "    deploy:"
+      echo "      resources:"
+      echo "        reservations:"
+      echo "          devices:"
+      echo "            - driver: nvidia"
+      echo "              count: 1"
+      echo "              capabilities: [compute, video, utility]"
+    fi
+    if [ -n "${ARR_NETWORK_NAME:-}" ]; then
+      echo
+      echo "networks:"
+      echo "  arr-net:"
+      echo "    external: true"
+      echo "    name: ${ARR_NETWORK_NAME}"
+    fi
+  } > docker-compose.override.yml
 else
   rm -f docker-compose.override.yml
 fi

@@ -15,7 +15,7 @@ See [PLAN.md](PLAN.md) for the full design and the rationale behind it.
 relocarr only moves, renames, and cleans up files that your own Radarr/Sonarr setup has already imported -- it contains no media, trackers, or sources of its own, and is meant for content you already have the rights to.
 
 
-**Status: v1.10.0 — stable, running real production traffic since v0.1.0.** Every core piece
+**Status: v1.10.1 — stable, running real production traffic since v0.1.0.** Every core piece
 (webhook receiver, job state machine, removal gate, download-client watcher, scheduler, Preflight
 page, Docker image) plus the Redownload, Queue, and Library-page tooling built since the initial
 release (PLAN.md §19) is implemented, tested, and has handled real imports end to end — see
@@ -41,9 +41,10 @@ cd relocarr
 ./install.sh
 ```
 
-The script asks a few questions (your downloads/staging root, your media/target root, and
-optionally the Docker network your Radarr/Sonarr/Transmission containers are already on), writes
-them to `.env`, then builds and starts the container.
+The script asks a few questions (your downloads/staging root, your media/target root, optionally
+the Docker network your Radarr/Sonarr/Transmission containers are already on, and whether to pass
+an NVIDIA GPU through for GPU recode), writes them to `.env`, then builds and starts the
+container.
 
 - **Re-run it any time** — with no flags it reuses your existing `.env`, rebuilds the image, and
   restarts the container without touching your configured apps or job history.
@@ -98,7 +99,12 @@ pipeline can miss:
 
 ### GPU recode (optional, NVIDIA GPU only)
 
-Off by default (Settings → General's "Enable GPU recode"). Nothing is transcoded automatically --
+Needs **both** an NVIDIA GPU passed through to the container (`./install.sh`'s GPU prompt, or
+`ENABLE_GPU=true` in `.env` + `./install.sh --reconfigure`) **and** the Settings → General "Enable
+GPU recode" flag turned on in the UI -- neither alone is enough, and neither is required for
+anything else in relocarr. A host with no GPU at all needs no special configuration; GPU
+passthrough is entirely opt-in infrastructure, not something every install carries. Nothing is
+transcoded automatically --
 enabling it adds an "AV1-coded (GPU recode candidates)" filter to the Library page, right next to
 the size-based filters, and a "Recode checked files below (GPU)" action on its file table,
 alongside Redownload. Check the files you want, submit, and each one is queued and re-encoded to
