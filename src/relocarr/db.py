@@ -149,6 +149,14 @@ DEFAULT_SETTINGS = {
     "recode_cq": "28",  # constant-quality target for non-AV1 recode sources
                          # (lower = higher quality & larger output) -- see
                          # transfer/transcode.py's DEFAULT_CQ/parse_cq.
+    "recode_staging_dir": "",  # optional override for where the GPU recode
+                                # worker stages a file during encode (copied
+                                # off the NAS, encoded locally, copied back --
+                                # see jobs/recode.py's resolve_staging_dir).
+                                # Empty = default to {config_dir}/recode-
+                                # staging. Must be reachable inside this
+                                # container and on local disk, not the NAS,
+                                # or GPU recode loses its whole point.
 }
 
 

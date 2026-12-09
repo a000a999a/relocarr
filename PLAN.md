@@ -1170,3 +1170,19 @@ message instead of an opaque Compose error. `ENABLE_GPU` added to `.env.example`
 GPU at all now needs zero special configuration -- GPU passthrough and the recode feature flag are
 two independent opt-ins, neither implying the other, matching how the feature was always described
 in the README even though the infrastructure hadn't actually matched that description until now.
+
+**GPU recode staging folder made user-configurable (2026-12-09).** Before this, the local-disk
+staging dir used to copy a file off the NAS, encode it locally, and copy it back (see the
+rsync/`bwlimit_mbps` throttling change above) was hardcoded as `{config_dir}/recode-staging` --
+fine as a default, since `./config` is always local disk, but with no way to point recoding at a
+different local disk (e.g. a dedicated fast SSD) without editing code. Added `recode_staging_dir`
+to Settings -> General, alongside the feature's other knobs (AV1 safety margin, non-AV1 CQ):
+empty keeps the existing default, a filled-in path overrides it via the new `jobs/recode.
+resolve_staging_dir` helper. Deliberately NOT modeled as a new "app" in Settings -> App Config --
+that section is for external services with their own API keys/base URLs (Radarr, Sonarr, Plex,
+download clients); this is a single global local-disk path consumed by the recode worker, the
+same shape as `bwlimit_mbps` and the other General settings, not a per-app concern. The override
+path still has to be reachable inside the container (mounted as a volume) and on local disk, not
+the NAS -- documented in the README and the settings page itself, not enforced in code, since
+there's no reliable way to verify "is this actually local disk" from inside a container.
+Version bumped 1.10.1 -> 1.11.0. 432 passing.

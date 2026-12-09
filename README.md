@@ -15,7 +15,7 @@ See [PLAN.md](PLAN.md) for the full design and the rationale behind it.
 relocarr only moves, renames, and cleans up files that your own Radarr/Sonarr setup has already imported -- it contains no media, trackers, or sources of its own, and is meant for content you already have the rights to.
 
 
-**Status: v1.10.1 — stable, running real production traffic since v0.1.0.** Every core piece
+**Status: v1.11.0 — stable, running real production traffic since v0.1.0.** Every core piece
 (webhook receiver, job state machine, removal gate, download-client watcher, scheduler, Preflight
 page, Docker image) plus the Redownload, Queue, and Library-page tooling built since the initial
 release (PLAN.md §19) is implemented, tested, and has handled real imports end to end — see
@@ -128,12 +128,16 @@ in the App column rather than the owning Radarr/Sonarr instance's name -- GPU re
 on-demand action, not something either `*arr` app does. Under the hood, the source is staged onto
 local disk first (reusing the same rsync/`bwlimit_mbps` throttle the import pipeline uses), encoded
 there, then staged back -- the GPU encode itself never reads or writes the NAS directly, so it
-can't tie up bandwidth a concurrent stream from the same NAS depends on.
+can't tie up bandwidth a concurrent stream from the same NAS depends on. The staging folder itself
+defaults to `{config dir}/recode-staging` (the same local disk `./config` is mounted from) and can
+be pointed at a different local disk instead via Settings → General's "GPU recode staging folder"
+-- that path must still be reachable inside the container (mount it as a volume) and on local
+disk, not the NAS, or staging loses its whole point.
 
 **Known constraints:** NVIDIA GPU with NVENC HEVC support only (no AMD/Intel/CPU-only encode);
 HEVC is the only supported target codec (any other codec is an eligible source); encoder settings
-aren't otherwise user-configurable, only the feature flag, AV1's safety margin, and non-AV1's CQ
-value are. A reasonably modern driver (roughly ≥610) works with the ffmpeg already bundled in the
+aren't otherwise user-configurable, only the feature flag, AV1's safety margin, non-AV1's CQ value,
+and the staging folder are. A reasonably modern driver (roughly ≥610) works with the ffmpeg already bundled in the
 image; an older/datacenter GPU on a frozen driver branch may need a custom-compiled ffmpeg instead
 — see [`docs/av1-transcode.md`](docs/av1-transcode.md). Full rationale and the complete
 constraints list: PLAN.md §19.

@@ -65,6 +65,18 @@
     The "output must not exceed the original's size" check still applies regardless.
   </p>
 
+  <label for="recode_staging_dir">GPU recode staging folder (optional override)</label>
+  <input type="text" name="recode_staging_dir" id="recode_staging_dir" placeholder="/config/recode-staging" value="{{ settings.recode_staging_dir }}">
+  <p style="color: var(--text-dim); font-size: 12px; margin: 4px 0 0;">
+    Where a file is staged during GPU recode: copied here off the NAS, encoded locally, then
+    copied back -- the encode itself never touches the NAS directly. Leave blank to use
+    <code>{config dir}/recode-staging</code> (the default -- the same local disk your config/
+    database already live on). Only set this to point recoding at a different local disk --
+    the path must be reachable inside this container (mount it as a volume in
+    docker-compose.yml) and must be on local disk, not a NAS mount, or GPU recode loses its
+    whole speed benefit.
+  </p>
+
   <button type="submit">Save</button>
 </form>
 {% endblock %}

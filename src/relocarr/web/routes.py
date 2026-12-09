@@ -467,6 +467,7 @@ def settings_general_submit(
     transcode_av1: str | None = Form(None),
     transcode_safety_margin: str | None = Form(None),
     recode_cq: str | None = Form(None),
+    recode_staging_dir: str | None = Form(None),
 ):
     values = {
         "dry_run": "true" if dry_run else "false",
@@ -477,6 +478,7 @@ def settings_general_submit(
         "transcode_av1": "true" if transcode_av1 else "false",
         "transcode_safety_margin": transcode_safety_margin or str(SAFETY_MARGIN_DEFAULT),
         "recode_cq": recode_cq or str(transcode.DEFAULT_CQ),
+        "recode_staging_dir": (recode_staging_dir or "").strip(),
     }
     with session(settings.db_path) as conn:
         for key, value in values.items():

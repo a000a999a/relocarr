@@ -66,6 +66,21 @@ def _final_destination_for_kept_output(source: Path) -> Path | None:
     return candidate
 
 
+def resolve_staging_dir(db_path: Path, override: str | None) -> Path:
+    """Where the GPU recode worker stages a file during encode.
+
+    Settings -> General's `recode_staging_dir` overrides the default
+    `{config_dir}/recode-staging` (i.e. alongside the database itself) --
+    e.g. to point at a dedicated faster local disk instead. The override
+    must still resolve to a path reachable inside this container (mounted
+    as a volume) and on local disk, not a NAS mount, or the whole point of
+    staging (see process_recode_job's docstring) is lost.
+    """
+    if override:
+        return Path(override)
+    return db_path.parent / "recode-staging"
+
+
 def process_recode_job(
     conn: sqlite3.Connection,
     job: sqlite3.Row,
@@ -235,7 +250,7 @@ def _process_one_queued_job(db_path: Path) -> None:
             job,
             safety_margin=safety_margin,
             cq=cq,
-            staging_dir=db_path.parent / "recode-staging",
+            staging_dir=resolve_staging_dir(db_path, settings_rows.get("recode_staging_dir")),
             bwlimit_mbps=bwlimit_mbps,
         )
 

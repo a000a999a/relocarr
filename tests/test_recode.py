@@ -9,6 +9,7 @@ from relocarr.db import init_db, session
 from relocarr.jobs.recode import (
     _process_one_queued_job,
     process_recode_job,
+    resolve_staging_dir,
     run_recode_queue_forever,
 )
 from relocarr.transfer import copier
@@ -419,6 +420,36 @@ def test_process_recode_job_fails_when_fallback_name_also_taken(db_path, tmp_pat
     assert "already exists" in job["error"]
     assert source.read_bytes() == original_bytes  # untouched
     assert (tmp_path / "movie (GPU recode).mkv").read_bytes() == b"something already there"  # untouched
+
+
+def test_resolve_staging_dir_defaults_to_config_dir_subfolder():
+    db_path = Path("/config/relocarr.db")
+    assert resolve_staging_dir(db_path, None) == Path("/config/recode-staging")
+    assert resolve_staging_dir(db_path, "") == Path("/config/recode-staging")
+
+
+def test_resolve_staging_dir_honors_override():
+    db_path = Path("/config/relocarr.db")
+    assert resolve_staging_dir(db_path, "/fast-disk/staging") == Path("/fast-disk/staging")
+
+
+def test_process_one_queued_job_stages_in_the_overridden_dir(db_path, tmp_path):
+    app_id = _insert_app(db_path)
+    with session(db_path) as conn:
+        conn.execute("UPDATE settings SET value = 'true' WHERE key = 'transcode_av1'")
+        override_dir = tmp_path / "custom-staging"
+        conn.execute(
+            "UPDATE settings SET value = ? WHERE key = 'recode_staging_dir'", (str(override_dir),)
+        )
+
+    source = tmp_path / "movie.mkv"
+    source.write_bytes(b"x" * 100)
+    _insert_recode_job(db_path, app_id, source, 100)
+
+    with patch("relocarr.jobs.recode.process_recode_job") as mock_process:
+        _process_one_queued_job(db_path)
+
+    assert mock_process.call_args.kwargs["staging_dir"] == override_dir
 
 
 def test_process_one_queued_job_skips_when_feature_disabled(db_path, tmp_path):
