@@ -21,6 +21,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Unauthenticated pulls of python:3.12-slim (the Dockerfile's base image) from
+      # docker.io share a rate limit across every unauthenticated puller on the runner's
+      # IP range -- confirmed live, 2026-12-16: "429 Too Many Requests" on an otherwise-
+      # correct build. Authenticating gets this build its own quota instead of sharing
+      # whatever that IP's reputation happens to be. Needs repo secrets DOCKERHUB_USERNAME
+      # + DOCKERHUB_TOKEN (Docker Hub account -> Account Settings -> Security -> New Access
+      # Token) added under Settings -> Secrets and variables -> Actions.
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       # A manual (workflow_dispatch) run gets its own manual-<sha> tag only --
       # never version/latest, so testing the workflow can't clobber a real release.
       - name: Derive image tags
