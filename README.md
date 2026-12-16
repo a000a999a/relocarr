@@ -43,15 +43,18 @@ cd relocarr
 
 The script asks a few questions (your downloads/staging root, your media/target root, optionally
 the Docker network your Radarr/Sonarr/Transmission containers are already on, and whether to pass
-an NVIDIA GPU through for GPU recode), writes them to `.env`, then builds and starts the
-container.
+an NVIDIA GPU through for GPU recode), writes them to `.env`, then pulls the published image
+(`ghcr.io/a000a999a/relocarr`, pinned to the version you cloned) and starts the container --
+no local build, no build toolchain needed.
 
-- **Re-run it any time** — with no flags it reuses your existing `.env`, rebuilds the image, and
-  restarts the container without touching your configured apps or job history.
+- **Re-run it any time** — with no flags it reuses your existing `.env`, pulls the image again,
+  and restarts the container without touching your configured apps or job history.
 - `./install.sh --reconfigure` — change the paths, network, port, etc. (backs up the old `.env`
   first).
 - `./install.sh --reset-db` — wipe all configured apps/jobs and start over from an empty database
   (backs up the old one first). Useful for a true "configure from scratch."
+- `./install.sh --build` — build the image from this checkout's own source instead of pulling it.
+  For development only; needs the full repo, not just `docker-compose.yml` + `.env`.
 
 The two root paths **must be the same path your *arr apps themselves use** — relocarr has to see
 each file at the exact path the *arr reports it at in the webhook payload. See `.env.example`

@@ -1,5 +1,6 @@
 services:
   relocarr:
+    image: ghcr.io/a000a999a/relocarr:${RELOCARR_VERSION:-latest}
     build: .
     container_name: relocarr
     restart: unless-stopped

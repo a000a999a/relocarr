@@ -642,27 +642,36 @@ Movie B)
 ## 17. Reference deployment (shipped, 2026-10-23)
 
 A prebuilt image is published to `ghcr.io/a000a999a/relocarr` on every `vX.Y.Z` tag push (see
-`.github/workflows/release.yml`, added 2026-12-16), tagged both with that version and `latest` --
-but `docker-compose.yml`/`./install.sh` don't consume it yet, so every user still builds locally
-from source via `docker-compose.yml` (builds the image with `build: .`) and `./install.sh`, both in
-the repo root. Switching the compose file to `image: ghcr.io/...` and `install.sh` to download
-rather than clone+build is a separate, not-yet-started follow-up -- deliberately split out since
-it also means the deploy directory should stop being a full git checkout, a bigger behavior change
-worth its own verification pass. `install.sh` is interactive: it prompts for the staging/target roots, optionally
-an existing Docker network to join by name (so relocarr can reach Radarr/Sonarr/Transmission by
-container hostname — left blank, it falls back to the default bridge network and the *arr apps
-are reached by host IP instead), PUID/PGID, and the port, then writes `.env` and runs
-`docker compose up -d --build`. The two root paths are bind-mounted source==target
+`.github/workflows/release.yml`, added 2026-12-16), tagged both with that version and `latest`.
+`docker-compose.yml` carries both `image: ghcr.io/a000a999a/relocarr:${RELOCARR_VERSION:-latest}`
+and `build: .` side by side (2026-12-16) -- the published image is the default, `build: .` stays
+only so this repo's own dev clone can still build+test local changes before they're ever pushed,
+via `docker compose build` / `./install.sh --build`. `install.sh` is interactive: it prompts for
+the staging/target roots, optionally an existing Docker network to join by name (so relocarr can
+reach Radarr/Sonarr/Transmission by container hostname — left blank, it falls back to the default
+bridge network and the *arr apps are reached by host IP instead), PUID/PGID, and the port, pins
+`RELOCARR_VERSION` in `.env` to the version string read straight out of this checkout's own
+`src/relocarr/__init__.py` (so a fresh install is reproducible -- the exact image for the release
+you cloned, not whatever `:latest` happens to be by install time), then writes `.env` and runs
+`docker compose pull && docker compose up -d` -- no build toolchain needed on the install host at
+all, unless `--build` is passed explicitly (development only; needs the full repo, not just
+`docker-compose.yml` + `.env`). The two root paths are bind-mounted source==target
 (`${DOWNLOADS_PATH}:${DOWNLOADS_PATH}`, `${MEDIA_PATH}:${MEDIA_PATH}`) since relocarr has to see
 each file at the exact path the *arr reports it at in the webhook payload — see `.env.example`.
+**Still not done: the deploy directory itself is still a full git checkout** (`.git`, `src`,
+`tests`, …) rather than just `docker-compose.yml` + `.env` + `config/` -- `install.sh` no longer
+needs the source tree to run (confirmed: it only reads `src/relocarr/__init__.py` for the version
+pin, falls back to `latest` if that file's missing), but nothing yet *generates* a slim deploy
+directory for a real first-time installer to clone instead of the whole repo. Separate follow-up.
 
-Re-running `install.sh` with no flags reuses the existing `.env`, rebuilds, and restarts without
-touching configured apps/jobs (the SQLite DB lives in the bind-mounted `./config`, untouched by
-a container recreate). `--reconfigure` re-asks every question (backs up the old `.env` first);
-`--reset-db` wipes just the database for a true from-scratch reconfigure (backs it up first too).
-Verified against the real production deployment: stopped the old hand-run `docker run`
-container, ran `install.sh --reconfigure` with the real values, confirmed both configured apps
-and all job history survived untouched, container healthy, scheduler polling normally.
+Re-running `install.sh` with no flags reuses the existing `.env`, pulls the image again, and
+restarts without touching configured apps/jobs (the SQLite DB lives in the bind-mounted `./config`,
+untouched by a container recreate). `--reconfigure` re-asks every question (backs up the old
+`.env` first); `--reset-db` wipes just the database for a true from-scratch reconfigure (backs it
+up first too). Verified against the real production deployment: stopped the old hand-run
+`docker run` container, ran `install.sh --reconfigure` with the real values, confirmed both
+configured apps and all job history survived untouched, container healthy, scheduler polling
+normally.
 
 Suggested layout on disk: downloads in `/downloads/<client>/<category>`, staging in
 `/downloads/<client>/staging/movies` and `/downloads/<client>/staging/tv` (same mount as the
@@ -1200,3 +1209,18 @@ existing `Dockerfile` and pushes `ghcr.io/a000a999a/relocarr` tagged both with t
 the deploy directory down to just compose+`.env`+`config/` instead of a full git checkout, is a
 separate follow-up, not started. No version bump for this change (CI/infra only, no app code
 touched).
+
+**`docker-compose.yml`/`install.sh` switched to the published image (2026-12-16), second step --
+see Section 17 for the full detail.** `docker-compose.yml` gained `image: ghcr.io/a000a999a/
+relocarr:${RELOCARR_VERSION:-latest}` alongside the existing `build: .` (kept deliberately, so this
+dev clone can still build+test local changes via `./install.sh --build` before they're ever
+pushed/tagged). `install.sh`'s final step changed from `docker compose up -d --build` to
+`docker compose pull && docker compose up -d` by default, and now pins `RELOCARR_VERSION` in
+`.env` to the version read straight out of `src/relocarr/__init__.py` at install time, so a fresh
+install reproducibly gets that exact release's image rather than silently tracking whatever
+`:latest` happens to be later. `RELOCARR_VERSION` added to `.env.example`. Verified: `docker
+compose config` resolves the image reference correctly with and without `RELOCARR_VERSION` set
+(falls back to `latest`), `bash -n install.sh` clean, 432 tests still passing (no app code
+touched). **Still not done, same gap noted in Section 17:** the deploy directory remains a full
+git checkout, not a slim compose+`.env`+`config/` folder -- a real first-time installer still has
+to clone the whole repo even though `install.sh` itself no longer needs the source tree to run.

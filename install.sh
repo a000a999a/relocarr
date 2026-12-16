@@ -1,22 +1,28 @@
 #!/usr/bin/env bash
 # Interactive install/reinstall for relocarr. Safe to re-run: with no flags it
-# reuses the existing .env, rebuilds the image, and restarts the container
-# without touching your configured apps/jobs.
+# reuses the existing .env, pulls the published image, and restarts the
+# container without touching your configured apps/jobs.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 RECONFIGURE=false
 RESET_DB=false
+BUILD_LOCAL=false
 for arg in "$@"; do
   case "$arg" in
     --reconfigure) RECONFIGURE=true ;;
     --reset-db) RESET_DB=true ;;
+    --build) BUILD_LOCAL=true ;;
     -h|--help)
-      echo "Usage: ./install.sh [--reconfigure] [--reset-db]"
+      echo "Usage: ./install.sh [--reconfigure] [--reset-db] [--build]"
       echo
-      echo "  (no flags)      first install, or rebuild+restart with existing settings"
+      echo "  (no flags)      first install, or pull the published image + restart with"
+      echo "                  existing settings"
       echo "  --reconfigure   re-ask every setup question, even if .env already exists"
       echo "  --reset-db      wipe the relocarr database (all apps/jobs) and start fresh"
+      echo "  --build         build the image from this checkout's own source instead of"
+      echo "                  pulling ghcr.io/a000a999a/relocarr -- for development only,"
+      echo "                  needs the full repo (not just docker-compose.yml + .env)"
       exit 0
       ;;
     *)
@@ -92,6 +98,12 @@ else
   read -rp "Port for the web UI [default: 8686]: " PORT_IN
   RELOCARR_PORT="${PORT_IN:-8686}"
 
+  # Pin to the version actually checked out, so a fresh install is reproducible
+  # (the published ghcr.io image for this exact release) rather than silently
+  # tracking whatever :latest happens to be by the time someone installs.
+  RELOCARR_VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' src/relocarr/__init__.py)"
+  RELOCARR_VERSION="${RELOCARR_VERSION:-latest}"
+
   cat > .env <<EOF
 DOWNLOADS_PATH=$DOWNLOADS_PATH
 MEDIA_PATH=$MEDIA_PATH
@@ -100,6 +112,7 @@ ENABLE_GPU=$ENABLE_GPU
 PUID=$PUID
 PGID=$PGID
 RELOCARR_PORT=$RELOCARR_PORT
+RELOCARR_VERSION=$RELOCARR_VERSION
 EOF
   echo "Saved .env."
 fi
@@ -167,8 +180,14 @@ if [ "$RESET_DB" = true ] && [ -f config/relocarr.db ]; then
 fi
 
 echo
-echo "Building and starting relocarr..."
-$COMPOSE up -d --build
+if [ "$BUILD_LOCAL" = true ]; then
+  echo "Building relocarr from source..."
+  $COMPOSE build
+else
+  echo "Pulling relocarr..."
+  $COMPOSE pull
+fi
+$COMPOSE up -d
 
 echo
 echo "Done. Web UI: http://localhost:${RELOCARR_PORT}/"
