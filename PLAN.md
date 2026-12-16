@@ -1262,3 +1262,7 @@ switched from `git clone` + `./install.sh` to `mkdir` + `curl install.sh` + `./i
 Deliberately tested read-only/non-destructively rather than end-to-end against this host's own
 `docker compose up -d` -- `container_name: relocarr` is hardcoded, and a real run from a scratch
 directory would have collided with and disrupted the actual production container.
+
+**Version bumped 1.11.1 -> 1.12.0 (2026-12-16), release for the slim-install change above.**
+Minor bump (new capability -- installing without a full `git clone` -- not a bug fix), tagged
+`v1.12.0`. 432 tests passing.
