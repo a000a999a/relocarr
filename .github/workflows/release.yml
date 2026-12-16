@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     tags: ['v*.*.*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,14 +21,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Derive version from tag
-        id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      # A manual (workflow_dispatch) run gets its own manual-<sha> tag only --
+      # never version/latest, so testing the workflow can't clobber a real release.
+      - name: Derive image tags
+        id: tags
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+            echo "tags=ghcr.io/a000a999a/relocarr:${version},ghcr.io/a000a999a/relocarr:latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=ghcr.io/a000a999a/relocarr:manual-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          tags: |
-            ghcr.io/a000a999a/relocarr:${{ steps.version.outputs.version }}
-            ghcr.io/a000a999a/relocarr:latest
+          tags: ${{ steps.tags.outputs.tags }}
