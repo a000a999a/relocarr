@@ -1266,3 +1266,16 @@ directory would have collided with and disrupted the actual production container
 **Version bumped 1.11.1 -> 1.12.0 (2026-12-16), release for the slim-install change above.**
 Minor bump (new capability -- installing without a full `git clone` -- not a bug fix), tagged
 `v1.12.0`. 432 tests passing.
+
+**v1.12.0's own release build failed on a Docker Hub rate limit pulling `python:3.12-slim`
+without credentials (2026-12-16) -- fixed by authenticating to Docker Hub in `release.yml` (needs repo
+secrets `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN`, added by the user).** Confirmed the real cause by
+re-running the failed job and reading its logs line by line rather than guessing: `429 Too Many
+Requests` the first two retries, then `401 Unauthorized: incorrect username or password` on a
+third -- both are docker.io's unauthenticated-pull token endpoint rejecting the request, just two
+different failure shapes of the same underlying throttle, confirmed by checking the step list
+(`gh run view --log`, counted step names) and finding only ONE `docker/login-action` ran (ghcr.io)
+even after the Docker Hub login step existed on `main` -- **a workflow re-run uses the workflow
+file frozen at the triggering commit, not whatever's on `main` now**, same lesson as the
+`v1.11.0`-predates-`release.yml` incident above. A new tag pointing at a commit that actually
+contains the fix is the only way to exercise it for real. Tagged `v1.12.1` for exactly this.
