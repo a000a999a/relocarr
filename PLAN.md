@@ -1224,3 +1224,16 @@ compose config` resolves the image reference correctly with and without `RELOCAR
 touched). **Still not done, same gap noted in Section 17:** the deploy directory remains a full
 git checkout, not a slim compose+`.env`+`config/` folder -- a real first-time installer still has
 to clone the whole repo even though `install.sh` itself no longer needs the source tree to run.
+
+**Version bumped 1.11.0 -> 1.11.1 (2026-12-16), specifically to make the switch above actually
+work end-to-end.** `v1.11.0` predates `release.yml`'s existence, so it was never built by it --
+confirmed live by running `docker compose pull` in the dev clone: `ghcr.io/a000a999a/relocarr:
+latest` didn't exist at all (`failed to resolve reference ... not found`), meaning `install.sh`'s
+new default path would fail for every single installer right now. GitHub also refused a
+`workflow_dispatch` run against the old `v1.11.0` ref directly (the workflow file didn't exist at
+that commit, so the trigger isn't registered there) -- and moving an already-published tag to a
+new commit isn't something to do casually. A real tag push is what actually exercises the
+on-tag-push trigger, so: bumped `VERSION` (no app code changed, purely to make the install/deploy
+pipeline itself real), tagged `v1.11.1`, pushed commit + tag for real. First genuine automated
+publish; `manual-<sha>` from the workflow_dispatch test earlier never touched `:latest`, by
+design. 432 tests passing.
