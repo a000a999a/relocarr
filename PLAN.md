@@ -658,11 +658,24 @@ all, unless `--build` is passed explicitly (development only; needs the full rep
 `docker-compose.yml` + `.env`). The two root paths are bind-mounted source==target
 (`${DOWNLOADS_PATH}:${DOWNLOADS_PATH}`, `${MEDIA_PATH}:${MEDIA_PATH}`) since relocarr has to see
 each file at the exact path the *arr reports it at in the webhook payload — see `.env.example`.
-**Still not done: the deploy directory itself is still a full git checkout** (`.git`, `src`,
-`tests`, …) rather than just `docker-compose.yml` + `.env` + `config/` -- `install.sh` no longer
-needs the source tree to run (confirmed: it only reads `src/relocarr/__init__.py` for the version
-pin, falls back to `latest` if that file's missing), but nothing yet *generates* a slim deploy
-directory for a real first-time installer to clone instead of the whole repo. Separate follow-up.
+
+**No `git clone` needed for a normal install (2026-12-16).** `install.sh` is now runnable entirely
+on its own: if `docker-compose.yml` isn't present (no local repo), it fetches the deploy version
+straight from `main` (`curl ... | sed '/^    build: \.$/d'` -- a single source of truth, the repo
+root's own `docker-compose.yml`, mechanically stripped of its `build: .` line rather than
+maintained as a second, driftable file) and the version pin falls back from reading
+`src/relocarr/__init__.py` to querying GitHub's tags API directly for the highest `vMAJOR.MINOR.
+PATCH` (same approach the System page's own update-check already uses -- the tags API, not
+`/releases/latest`, since not every tag gets a formal Release). `--build` now fails fast with a
+clear message ("clone the full repo instead") if `Dockerfile` isn't present, rather than failing
+confusingly later inside `docker compose build`. End result matches the goal exactly: a real
+install ends up with just `docker-compose.yml` + `.env` + `config/`, nothing else. Verified
+(read-only / non-destructive, deliberately never ran a real `docker compose up -d` against this --
+`container_name: relocarr` is hardcoded and would collide with the real production container):
+the fetch+strip one-liner in an empty scratch directory (confirmed `build: .` gone, `image:` line
+intact), the tags-API fallback resolving to `1.11.1` (the real current highest tag), and `docker
+compose config` in that scratch directory with a fake `.env` resolving to exactly `image: ghcr.io/
+a000a999a/relocarr:1.11.1`, no `build:` section at all, correct bind mounts.
 
 Re-running `install.sh` with no flags reuses the existing `.env`, pulls the image again, and
 restarts without touching configured apps/jobs (the SQLite DB lives in the bind-mounted `./config`,
@@ -1237,3 +1250,15 @@ on-tag-push trigger, so: bumped `VERSION` (no app code changed, purely to make t
 pipeline itself real), tagged `v1.11.1`, pushed commit + tag for real. First genuine automated
 publish; `manual-<sha>` from the workflow_dispatch test earlier never touched `:latest`, by
 design. 432 tests passing.
+
+**Deploy directory slimmed down, final step of the "installable product" push -- see Section 17
+for the full detail (2026-12-16).** `install.sh` now works standalone: fetches `docker-compose.yml`
+from GitHub (stripped of `build: .`) if it's not already present, and falls back from reading
+`src/relocarr/__init__.py` to GitHub's tags API when pinning `RELOCARR_VERSION`, so it no longer
+needs the source tree at all for a normal install -- only `--build` does, and that now fails with
+a clear message rather than a confusing one if `Dockerfile` is missing. README's Install section
+switched from `git clone` + `./install.sh` to `mkdir` + `curl install.sh` + `./install.sh`, with
+`git clone` kept as the explicit `--build`/development path. No app code touched, no version bump.
+Deliberately tested read-only/non-destructively rather than end-to-end against this host's own
+`docker compose up -d` -- `container_name: relocarr` is hardcoded, and a real run from a scratch
+directory would have collided with and disrupted the actual production container.

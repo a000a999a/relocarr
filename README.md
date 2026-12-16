@@ -36,15 +36,20 @@ PLAN.md's "v0.1 implementation status" under §15 and the features added since u
 Requires Docker + the Docker Compose plugin.
 
 ```bash
-git clone https://github.com/a000a999a/relocarr.git
-cd relocarr
+mkdir relocarr && cd relocarr
+curl -O https://raw.githubusercontent.com/a000a999a/relocarr/main/install.sh
+chmod +x install.sh
 ./install.sh
 ```
+
+No `git clone` needed for a normal install -- the script fetches the one file it actually needs
+(`docker-compose.yml`) straight from GitHub if it's not already there, so the directory you end up
+with is just `docker-compose.yml` + `.env` + `config/`, not a copy of the whole source tree.
 
 The script asks a few questions (your downloads/staging root, your media/target root, optionally
 the Docker network your Radarr/Sonarr/Transmission containers are already on, and whether to pass
 an NVIDIA GPU through for GPU recode), writes them to `.env`, then pulls the published image
-(`ghcr.io/a000a999a/relocarr`, pinned to the version you cloned) and starts the container --
+(`ghcr.io/a000a999a/relocarr`, pinned to the latest release) and starts the container --
 no local build, no build toolchain needed.
 
 - **Re-run it any time** — with no flags it reuses your existing `.env`, pulls the image again,
@@ -54,7 +59,8 @@ no local build, no build toolchain needed.
 - `./install.sh --reset-db` — wipe all configured apps/jobs and start over from an empty database
   (backs up the old one first). Useful for a true "configure from scratch."
 - `./install.sh --build` — build the image from this checkout's own source instead of pulling it.
-  For development only; needs the full repo, not just `docker-compose.yml` + `.env`.
+  For development only; needs the full repo (`git clone` first), not just `docker-compose.yml` +
+  `.env`.
 
 The two root paths **must be the same path your *arr apps themselves use** — relocarr has to see
 each file at the exact path the *arr reports it at in the webhook payload. See `.env.example`

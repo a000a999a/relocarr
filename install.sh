@@ -46,6 +46,28 @@ else
   exit 1
 fi
 
+if [ "$BUILD_LOCAL" = true ] && [ ! -f Dockerfile ]; then
+  echo "--build needs this checkout's own source (no Dockerfile here) -- clone the full repo instead:"
+  echo "  git clone https://github.com/a000a999a/relocarr.git && cd relocarr && ./install.sh --build"
+  exit 1
+fi
+
+# Only docker-compose.yml + .env + config/ are needed to actually run relocarr -- if this
+# script is being run on its own (not from a full git clone), fetch the one file it's missing
+# rather than requiring the whole repo. Strips "build: ." (there's no Dockerfile/src to build
+# from here) so a stray --build attempt fails fast above instead of confusingly mid-deploy.
+if [ ! -f docker-compose.yml ]; then
+  echo "docker-compose.yml not found here -- fetching the deploy version from GitHub..."
+  if ! curl -fsSL https://raw.githubusercontent.com/a000a999a/relocarr/main/docker-compose.yml \
+      | sed '/^    build: \.$/d' > docker-compose.yml || [ ! -s docker-compose.yml ]; then
+    echo "Could not download docker-compose.yml. Check your network, or clone the full repo instead:"
+    echo "  git clone https://github.com/a000a999a/relocarr.git && cd relocarr && ./install.sh"
+    rm -f docker-compose.yml
+    exit 1
+  fi
+  echo "Saved docker-compose.yml."
+fi
+
 if [ -f .env ] && [ "$RECONFIGURE" = false ]; then
   echo "Reusing existing .env (run './install.sh --reconfigure' to change settings)."
 else
@@ -98,10 +120,20 @@ else
   read -rp "Port for the web UI [default: 8686]: " PORT_IN
   RELOCARR_PORT="${PORT_IN:-8686}"
 
-  # Pin to the version actually checked out, so a fresh install is reproducible
-  # (the published ghcr.io image for this exact release) rather than silently
-  # tracking whatever :latest happens to be by the time someone installs.
-  RELOCARR_VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' src/relocarr/__init__.py)"
+  # Pin to a real version, so a fresh install is reproducible (the published ghcr.io
+  # image for one specific release) rather than silently tracking whatever :latest
+  # happens to be by the time someone installs.
+  if [ -f src/relocarr/__init__.py ]; then
+    # Full clone: pin to the version actually checked out.
+    RELOCARR_VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' src/relocarr/__init__.py)"
+  else
+    # Standalone install, no source tree to read a version out of -- ask GitHub
+    # directly for the highest vMAJOR.MINOR.PATCH tag. Same source the System page's
+    # own update-check uses (the tags API, not /releases/latest -- not every tag gets
+    # a formal GitHub Release).
+    RELOCARR_VERSION="$(curl -fsSL https://api.github.com/repos/a000a999a/relocarr/tags \
+      | grep -o '"name": *"v[0-9][0-9.]*"' | sed 's/.*"v\(.*\)"/\1/' | sort -V | tail -1)"
+  fi
   RELOCARR_VERSION="${RELOCARR_VERSION:-latest}"
 
   cat > .env <<EOF
