@@ -641,9 +641,14 @@ Movie B)
 
 ## 17. Reference deployment (shipped, 2026-10-23)
 
-No prebuilt image is published (no `ghcr.io`/Docker Hub tag) — every user builds locally from
-source, via `docker-compose.yml` (builds the image with `build: .`) and `./install.sh`, both in
-the repo root. `install.sh` is interactive: it prompts for the staging/target roots, optionally
+A prebuilt image is published to `ghcr.io/a000a999a/relocarr` on every `vX.Y.Z` tag push (see
+`.github/workflows/release.yml`, added 2026-12-16), tagged both with that version and `latest` --
+but `docker-compose.yml`/`./install.sh` don't consume it yet, so every user still builds locally
+from source via `docker-compose.yml` (builds the image with `build: .`) and `./install.sh`, both in
+the repo root. Switching the compose file to `image: ghcr.io/...` and `install.sh` to download
+rather than clone+build is a separate, not-yet-started follow-up -- deliberately split out since
+it also means the deploy directory should stop being a full git checkout, a bigger behavior change
+worth its own verification pass. `install.sh` is interactive: it prompts for the staging/target roots, optionally
 an existing Docker network to join by name (so relocarr can reach Radarr/Sonarr/Transmission by
 container hostname — left blank, it falls back to the default bridge network and the *arr apps
 are reached by host IP instead), PUID/PGID, and the port, then writes `.env` and runs
@@ -1186,3 +1191,12 @@ path still has to be reachable inside the container (mounted as a volume) and on
 the NAS -- documented in the README and the settings page itself, not enforced in code, since
 there's no reliable way to verify "is this actually local disk" from inside a container.
 Version bumped 1.10.1 -> 1.11.0. 432 passing.
+
+**GHCR release workflow added (2026-12-16), first step toward a real "installable product" --
+see Section 17.** New `.github/workflows/release.yml`: on every `vX.Y.Z` tag push, builds the
+existing `Dockerfile` and pushes `ghcr.io/a000a999a/relocarr` tagged both with that version and
+`latest`. Deliberately scoped to just the image build/publish -- `docker-compose.yml` still says
+`build: .` and `install.sh` still clones+builds from source; switching those over, and slimming
+the deploy directory down to just compose+`.env`+`config/` instead of a full git checkout, is a
+separate follow-up, not started. No version bump for this change (CI/infra only, no app code
+touched).
