@@ -45,7 +45,7 @@ jobs:
             echo "tags=ghcr.io/a000a999a/relocarr:manual-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           push: true
